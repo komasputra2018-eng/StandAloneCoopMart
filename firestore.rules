@@ -1,0 +1,392 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isBootstrapAdmin() {
+      return isVerified() && request.auth.token.email == 'komasputra2018@gmail.com';
+    }
+
+    function hasUserDoc() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function myUserDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isActiveUser() {
+      return isVerified() && hasUserDoc() && myUserDoc().active == true;
+    }
+
+    function myRole() {
+      return myUserDoc().role;
+    }
+
+    function isSuperAdmin() {
+      return isBootstrapAdmin() || (isActiveUser() && myRole() == 'superadmin');
+    }
+
+    function isAdmin() {
+      return isBootstrapAdmin() || (isActiveUser() && myRole() in ['superadmin', 'admin']);
+    }
+
+    function isProductManager() {
+      return isBootstrapAdmin() || (isActiveUser() && myRole() in ['superadmin', 'admin', 'manager']);
+    }
+
+    function isDeleter() {
+      return isBootstrapAdmin() || (isActiveUser() && myRole() in ['superadmin', 'admin', 'manager']);
+    }
+
+    function isEditor() {
+      return isBootstrapAdmin() || (isActiveUser() && myRole() in ['superadmin', 'admin', 'manager', 'staff']);
+    }
+
+    function isAuditorOrAbove() {
+      return isBootstrapAdmin() || (isActiveUser() && myRole() in ['superadmin', 'admin', 'manager', 'viewer']);
+    }
+
+    // --- Entity Validation Blueprints ---
+    function isValidRole(r) {
+      return r in ['superadmin', 'admin', 'manager', 'staff', 'viewer', 'guest'];
+    }
+
+    function isValidUserCreate(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'name', 'role', 'active', 'lastLogin', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'name', 'role', 'active', 'lastLogin', 'createdAt'])
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.email is string && data.email.size() <= 254
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && isValidRole(data.role)
+        && data.active is bool && data.active == true
+        && data.lastLogin == request.time
+        && data.createdAt == request.time
+        && (isBootstrapAdmin() ? data.role == 'superadmin' : data.role == 'guest');
+    }
+
+    function isValidUserUpdate(data, oldData, userId) {
+      return data.keys().hasAll(['uid', 'email', 'name', 'role', 'active', 'lastLogin', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'name', 'role', 'active', 'lastLogin', 'createdAt'])
+        && data.uid == oldData.uid
+        && data.uid == userId
+        && data.createdAt == oldData.createdAt
+        && data.email is string && data.email.size() <= 254
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && isValidRole(data.role)
+        && data.active is bool
+        && data.lastLogin is timestamp;
+    }
+
+    function isValidSetting(data, settingId) {
+      return data.keys().hasAll(['key', 'workspaceId', 'value', 'updatedBy', 'updatedByUid', 'updatedAt'])
+        && data.keys().hasOnly(['key', 'workspaceId', 'value', 'updatedBy', 'updatedByUid', 'updatedAt'])
+        && data.key == settingId
+        && data.workspaceId == 'default'
+        && data.value is map
+        && data.updatedBy is string && data.updatedBy.size() <= 254
+        && data.updatedByUid == request.auth.uid
+        && data.updatedAt == request.time;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['workspaceId', 'userUid', 'user', 'role', 'category', 'action', 'status', 'detail', 'ts', 'createdAt'])
+        && data.keys().hasOnly(['workspaceId', 'userUid', 'user', 'role', 'category', 'action', 'status', 'detail', 'ts', 'createdAt'])
+        && data.workspaceId == 'default'
+        && data.userUid == request.auth.uid
+        && data.user is string && data.user.size() <= 254
+        && data.role is string && data.role.size() <= 60
+        && data.category in ['AUTH', 'RBAC', 'CONFIG', 'DATA', 'EXPORT', 'SECURITY']
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 160
+        && data.status in ['SUCCESS', 'DENIED', 'WARNING']
+        && data.detail is string && data.detail.size() <= 400
+        && data.ts is string && data.ts.size() <= 40
+        && data.createdAt == request.time;
+    }
+
+    function isValidReceipt(data) {
+      return data.keys().hasAll(['workspaceId', 'clientId', 'sig', 'name', 'status', 'error', 'thumb', 'd', 'items', 'createdByUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['workspaceId', 'clientId', 'sig', 'name', 'status', 'error', 'thumb', 'd', 'items', 'createdByUid', 'createdAt', 'updatedAt'])
+        && data.workspaceId == 'default'
+        && data.clientId is number
+        && data.sig is string && data.sig.size() <= 200
+        && data.name is string && data.name.size() <= 200
+        && data.status in ['queued', 'reading', 'done', 'error']
+        && data.error is string && data.error.size() <= 500
+        && data.thumb is string && data.thumb.size() <= 300000
+        && data.d is map
+        && data.items is list && data.items.size() <= 2000
+        && (data.items.size() == 0 || data.items[0] is map)
+        && data.createdByUid is string && data.createdByUid.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidStatement(data) {
+      return data.keys().hasAll(['workspaceId', 'sig', 'bank', 'name', 'createdIso', 'createdSource', 'meta', 'txns', 'validation', 'carry', 'createdByUid', 'createdAt'])
+        && data.keys().hasOnly(['workspaceId', 'sig', 'bank', 'name', 'createdIso', 'createdSource', 'meta', 'txns', 'validation', 'carry', 'createdByUid', 'createdAt'])
+        && data.workspaceId == 'default'
+        && data.sig is string && data.sig.size() >= 1 && data.sig.size() <= 200
+        && data.bank is string && data.bank.size() <= 120
+        && data.name is string && data.name.size() <= 200
+        && (data.createdIso == null || (data.createdIso is string && data.createdIso.size() <= 40))
+        && data.createdSource is string && data.createdSource.size() <= 80
+        && data.meta is map
+        && data.txns is list && data.txns.size() <= 5000
+        && (data.txns.size() == 0 || data.txns[0] is map)
+        && data.validation is map
+        && (data.carry == null || data.carry is map)
+        && data.createdByUid is string && data.createdByUid.size() <= 128
+        && data.createdAt is timestamp;
+    }
+
+    function isValidVendingMeta(data) {
+      return data.keys().hasAll(['workspaceId', 'filePurchases', 'mappings', 'stockEdits', 'posImportBatches', 'salesChunkCount', 'updatedByUid', 'updatedAt'])
+        && data.keys().hasOnly(['workspaceId', 'filePurchases', 'mappings', 'stockEdits', 'posImportBatches', 'salesChunkCount', 'updatedByUid', 'updatedAt'])
+        && data.workspaceId == 'default'
+        && data.filePurchases is list && data.filePurchases.size() <= 5000
+        && (data.filePurchases.size() == 0 || data.filePurchases[0] is map)
+        && data.mappings is map
+        && data.stockEdits is map
+        && data.posImportBatches is list && data.posImportBatches.size() <= 5000
+        && (data.posImportBatches.size() == 0 || data.posImportBatches[0] is map)
+        && data.salesChunkCount is int && data.salesChunkCount >= 0 && data.salesChunkCount <= 500
+        && data.updatedByUid == request.auth.uid
+        && data.updatedAt == request.time;
+    }
+
+    function isValidVendingChunk(data) {
+      return data.keys().hasAll(['workspaceId', 'chunkIndex', 'rows', 'updatedByUid', 'updatedAt'])
+        && data.keys().hasOnly(['workspaceId', 'chunkIndex', 'rows', 'updatedByUid', 'updatedAt'])
+        && data.workspaceId == 'default'
+        && data.chunkIndex is int && data.chunkIndex >= 0 && data.chunkIndex <= 500
+        && data.rows is list && data.rows.size() <= 600
+        && (data.rows.size() == 0 || data.rows[0] is map)
+        && data.updatedByUid == request.auth.uid
+        && data.updatedAt == request.time;
+    }
+
+    function isValidArchive(data) {
+      return data.keys().hasAll(['workspaceId', 'numericId', 'label', 'periodStart', 'periodEnd', 'receiptsCount', 'statementsCount', 'salesCount', 'receipts', 'statements', 'vending', 'archivedByUid', 'archivedByEmail', 'archivedAt'])
+        && data.keys().hasOnly(['workspaceId', 'numericId', 'label', 'periodStart', 'periodEnd', 'receiptsCount', 'statementsCount', 'salesCount', 'receipts', 'statements', 'vending', 'archivedByUid', 'archivedByEmail', 'archivedAt'])
+        && data.workspaceId == 'default'
+        && data.numericId is int && data.numericId > 0
+        && data.label is string && data.label.size() >= 1 && data.label.size() <= 120
+        && data.periodStart is string && data.periodStart.size() <= 20
+        && data.periodEnd is string && data.periodEnd.size() <= 20
+        && data.receiptsCount is int && data.receiptsCount >= 0
+        && data.statementsCount is int && data.statementsCount >= 0
+        && data.salesCount is int && data.salesCount >= 0
+        && data.receipts is list && data.receipts.size() <= 2000
+        && (data.receipts.size() == 0 || data.receipts[0] is map)
+        && data.statements is list && data.statements.size() <= 500
+        && (data.statements.size() == 0 || data.statements[0] is map)
+        && data.vending is map
+        && data.archivedByUid == request.auth.uid
+        && data.archivedByEmail is string && data.archivedByEmail.size() <= 254
+        && data.archivedAt == request.time;
+    }
+
+    function isValidProduct(data) {
+      return data.keys().hasAll(['workspaceId', 'numericId', 'skuCode', 'name', 'sizeLabel', 'brand', 'categoryGroup', 'subCategory', 'uom', 'defaultPack', 'sellingPrice', 'costPrice', 'minStock', 'barcode', 'supplierAliases', 'vendingAliases', 'active', 'notes', 'updatedByUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['workspaceId', 'numericId', 'skuCode', 'name', 'sizeLabel', 'brand', 'categoryGroup', 'subCategory', 'uom', 'defaultPack', 'sellingPrice', 'costPrice', 'minStock', 'barcode', 'supplierAliases', 'vendingAliases', 'active', 'notes', 'updatedByUid', 'createdAt', 'updatedAt'])
+        && data.workspaceId == 'default'
+        && data.numericId is int && data.numericId > 0
+        && data.skuCode is string && data.skuCode.size() <= 60
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
+        && data.sizeLabel is string && data.sizeLabel.size() >= 1 && data.sizeLabel.size() <= 60
+        && data.brand is string && data.brand.size() <= 80
+        && data.categoryGroup is string && data.categoryGroup.size() <= 60
+        && data.subCategory is string && data.subCategory.size() <= 80
+        && data.uom in ['pcs', 'pack', 'box', 'kg', 'g', 'L']
+        && (data.defaultPack == null || (data.defaultPack is int && data.defaultPack >= 1 && data.defaultPack <= 1000))
+        && (data.sellingPrice == null || (data.sellingPrice is number && data.sellingPrice >= 0))
+        && (data.costPrice == null || (data.costPrice is number && data.costPrice >= 0))
+        && data.minStock is number && data.minStock >= 0 && data.minStock <= 100000
+        && data.barcode is string && data.barcode.size() <= 80
+        && data.supplierAliases is list && data.supplierAliases.size() <= 100
+        && (data.supplierAliases.size() == 0 || data.supplierAliases[0] is string)
+        && data.vendingAliases is list && data.vendingAliases.size() <= 100
+        && (data.vendingAliases.size() == 0 || data.vendingAliases[0] is string)
+        && data.active is bool
+        && data.notes is string && data.notes.size() <= 400
+        && data.updatedByUid == request.auth.uid
+        && data.createdAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function canWriteSetting(settingId) {
+      return (settingId in ['public_appearance', 'app_config', 'workspace_logo'] && isAdmin())
+        || (settingId in ['rbac_matrix', 'raci_matrix'] && isSuperAdmin())
+        || (settingId == 'legacy_import_dismissed' && isProductManager())
+        || (settingId in ['report_vending_prefs', 'pos_templates', 'daily_settlements', 'workspace_versions'] && isEditor());
+    }
+
+    // --- Collection Rules ---
+
+    // Startup connection check document
+    match /test/{docId} {
+      allow get: if docId == 'connection';
+      allow list, write: if false;
+    }
+
+    // Team user profiles (PII isolated to owner or Admin)
+    match /users/{userId} {
+      allow get: if isVerified() && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerified() && isValidId(userId) && isOwner(userId) && isValidUserCreate(incoming(), userId);
+      allow update: if isVerified() && isValidId(userId) && isValidUserUpdate(incoming(), existing(), userId) && (
+        (
+          isOwner(userId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'name', 'lastLogin', 'role'])
+          && incoming().lastLogin == request.time
+          && (
+            incoming().role == existing().role
+            || (isBootstrapAdmin() && incoming().role == 'superadmin')
+          )
+        )
+        || (
+          isAdmin()
+          && userId != request.auth.uid
+          && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'active'])
+          && (existing().role != 'superadmin' || isSuperAdmin())
+          && (incoming().role != 'superadmin' || isSuperAdmin())
+        )
+      );
+      allow delete: if isAdmin() && isValidId(userId) && userId != request.auth.uid && (existing().role != 'superadmin' || isSuperAdmin());
+    }
+
+    // Named workspace settings
+    match /settings/{settingId} {
+      allow get: if settingId == 'public_appearance' || (isValidId(settingId) && isActiveUser());
+      allow list: if false;
+      allow create: if isValidId(settingId) && isValidSetting(incoming(), settingId) && canWriteSetting(settingId);
+      allow update: if isValidId(settingId)
+        && isValidSetting(incoming(), settingId)
+        && incoming().key == existing().key
+        && incoming().workspaceId == existing().workspaceId
+        && incoming().diff(existing()).affectedKeys().hasOnly(['value', 'updatedBy', 'updatedByUid', 'updatedAt'])
+        && canWriteSetting(settingId);
+      allow delete: if isSuperAdmin() && isValidId(settingId);
+    }
+
+    // Immutable audit trail
+    match /audit_logs/{logId} {
+      allow get: if isValidId(logId) && isAuditorOrAbove();
+      allow list: if isAuditorOrAbove() && resource.data.workspaceId == 'default';
+      allow create: if isVerified() && isValidId(logId) && isValidAuditLog(incoming());
+      allow update: if false;
+      allow delete: if isSuperAdmin() && isValidId(logId);
+    }
+
+    // Supplier receipts & credit notes
+    match /receipts/{receiptId} {
+      allow get: if isValidId(receiptId) && isActiveUser();
+      allow list: if isActiveUser() && resource.data.workspaceId == 'default';
+      allow create: if isEditor() && isValidId(receiptId) && isValidReceipt(incoming()) && incoming().createdByUid == request.auth.uid && incoming().createdAt == request.time;
+      allow update: if isEditor()
+        && isValidId(receiptId)
+        && isValidReceipt(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().workspaceId == existing().workspaceId
+        && incoming().diff(existing()).affectedKeys().hasOnly(['clientId', 'sig', 'name', 'status', 'error', 'thumb', 'd', 'items', 'updatedAt']);
+      allow delete: if isDeleter() && isValidId(receiptId);
+    }
+
+    // Bank statements
+    match /statements/{statementId} {
+      allow get: if isValidId(statementId) && isActiveUser();
+      allow list: if isActiveUser() && resource.data.workspaceId == 'default';
+      allow create: if isEditor() && isValidId(statementId) && isValidStatement(incoming()) && incoming().createdByUid == request.auth.uid && incoming().createdAt == request.time;
+      allow update: if isEditor()
+        && isValidId(statementId)
+        && isValidStatement(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().workspaceId == existing().workspaceId
+        && incoming().diff(existing()).affectedKeys().hasOnly(['sig', 'bank', 'name', 'createdIso', 'createdSource', 'meta', 'txns', 'validation', 'carry']);
+      allow delete: if isDeleter() && isValidId(statementId);
+    }
+
+    // POS workspace metadata
+    match /vending_meta/{metaId} {
+      allow get: if metaId == 'default' && isActiveUser();
+      allow list: if false;
+      allow create: if metaId == 'default' && isEditor() && isValidVendingMeta(incoming());
+      allow update: if metaId == 'default'
+        && isEditor()
+        && isValidVendingMeta(incoming())
+        && incoming().workspaceId == existing().workspaceId
+        && incoming().diff(existing()).affectedKeys().hasOnly(['filePurchases', 'mappings', 'stockEdits', 'posImportBatches', 'salesChunkCount', 'updatedByUid', 'updatedAt']);
+      allow delete: if metaId == 'default' && isDeleter();
+    }
+
+    // Chunked POS sales rows
+    match /vending_sales_chunks/{chunkId} {
+      allow get: if isValidId(chunkId) && isActiveUser();
+      allow list: if isActiveUser() && resource.data.workspaceId == 'default';
+      allow create: if isEditor() && isValidId(chunkId) && isValidVendingChunk(incoming());
+      allow update: if isEditor()
+        && isValidId(chunkId)
+        && isValidVendingChunk(incoming())
+        && incoming().workspaceId == existing().workspaceId
+        && incoming().chunkIndex == existing().chunkIndex
+        && incoming().diff(existing()).affectedKeys().hasOnly(['rows', 'updatedByUid', 'updatedAt']);
+      allow delete: if isEditor() && isValidId(chunkId);
+    }
+
+    // Archived workspace snapshots (immutable)
+    match /archives/{archiveId} {
+      allow get: if isValidId(archiveId) && isActiveUser();
+      allow list: if isActiveUser() && resource.data.workspaceId == 'default';
+      allow create: if isEditor() && isValidId(archiveId) && isValidArchive(incoming());
+      allow update: if false;
+      allow delete: if isDeleter() && isValidId(archiveId);
+    }
+
+    // Master Product Catalog
+    match /products/{productId} {
+      allow get: if isValidId(productId) && isActiveUser();
+      allow list: if isActiveUser() && resource.data.workspaceId == 'default';
+      allow create: if isProductManager() && isValidId(productId) && isValidProduct(incoming()) && incoming().createdAt == request.time;
+      allow update: if isProductManager()
+        && isValidId(productId)
+        && isValidProduct(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().numericId == existing().numericId
+        && incoming().workspaceId == existing().workspaceId
+        && incoming().diff(existing()).affectedKeys().hasOnly(['skuCode', 'name', 'sizeLabel', 'brand', 'categoryGroup', 'subCategory', 'uom', 'defaultPack', 'sellingPrice', 'costPrice', 'minStock', 'barcode', 'supplierAliases', 'vendingAliases', 'active', 'notes', 'updatedByUid', 'updatedAt']);
+      allow delete: if isProductManager() && isValidId(productId);
+    }
+  }
+}

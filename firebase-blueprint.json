@@ -1,0 +1,502 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "User Profile",
+      "description": "Authenticated team member profile, role assignment, and active status.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID."
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 254,
+          "description": "User email address."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Display name."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["superadmin", "admin", "manager", "staff", "viewer", "guest"],
+          "description": "Assigned RBAC role."
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether account is enabled."
+        },
+        "lastLogin": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last sign-in."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was created."
+        }
+      },
+      "required": ["uid", "email", "name", "role", "active", "createdAt"]
+    },
+    "WorkspaceSetting": {
+      "title": "Workspace Setting",
+      "description": "Named configuration, RBAC/RACI, branding, POS template, settlement, or version metadata document.",
+      "type": "object",
+      "properties": {
+        "key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Setting identifier matching the document ID."
+        },
+        "workspaceId": {
+          "type": "string",
+          "enum": ["default"],
+          "description": "Workspace partition identifier."
+        },
+        "value": {
+          "type": "object",
+          "description": "Structured setting payload."
+        },
+        "updatedBy": {
+          "type": "string",
+          "maxLength": 254,
+          "description": "Email of user who last saved this setting."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of last editor."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": ["key", "workspaceId", "value", "updatedByUid", "updatedAt"]
+    },
+    "AuditEntry": {
+      "title": "Audit Log Entry",
+      "description": "Immutable security and operational audit event.",
+      "type": "object",
+      "properties": {
+        "workspaceId": {
+          "type": "string",
+          "enum": ["default"]
+        },
+        "userUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "user": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "role": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "category": {
+          "type": "string",
+          "enum": ["AUTH", "RBAC", "CONFIG", "DATA", "EXPORT", "SECURITY"]
+        },
+        "action": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "status": {
+          "type": "string",
+          "enum": ["SUCCESS", "DENIED", "WARNING"]
+        },
+        "detail": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "ts": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["workspaceId", "userUid", "user", "role", "category", "action", "status", "detail", "ts", "createdAt"]
+    },
+    "ReceiptRecord": {
+      "title": "Supplier Receipt",
+      "description": "Supplier invoice or credit note header, line items, and optional thumbnail.",
+      "type": "object",
+      "properties": {
+        "workspaceId": {
+          "type": "string",
+          "enum": ["default"]
+        },
+        "clientId": {
+          "type": "integer"
+        },
+        "sig": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "status": {
+          "type": "string",
+          "enum": ["queued", "reading", "done", "error"]
+        },
+        "error": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "thumb": {
+          "type": "string",
+          "maxLength": 300000
+        },
+        "d": {
+          "type": "object"
+        },
+        "items": {
+          "type": "array"
+        },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["workspaceId", "clientId", "sig", "name", "status", "error", "thumb", "d", "items", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "BankStatement": {
+      "title": "Bank Statement",
+      "description": "Parsed bank statement metadata, transactions, and validation checks.",
+      "type": "object",
+      "properties": {
+        "workspaceId": {
+          "type": "string",
+          "enum": ["default"]
+        },
+        "sig": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "bank": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "createdIso": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdSource": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "meta": {
+          "type": "object"
+        },
+        "txns": {
+          "type": "array"
+        },
+        "validation": {
+          "type": "object"
+        },
+        "carry": {
+          "type": "object"
+        },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["workspaceId", "sig", "bank", "name", "meta", "txns", "validation", "createdByUid", "createdAt"]
+    },
+    "VendingWorkspaceMeta": {
+      "title": "POS Sales & Stock Metadata",
+      "description": "Opening stock, SKU mappings, stock adjustments, and POS import batch metadata.",
+      "type": "object",
+      "properties": {
+        "workspaceId": {
+          "type": "string",
+          "enum": ["default"]
+        },
+        "filePurchases": {
+          "type": "array"
+        },
+        "mappings": {
+          "type": "object"
+        },
+        "stockEdits": {
+          "type": "object"
+        },
+        "posImportBatches": {
+          "type": "array"
+        },
+        "salesChunkCount": {
+          "type": "integer"
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["workspaceId", "filePurchases", "mappings", "stockEdits", "posImportBatches", "salesChunkCount", "updatedByUid", "updatedAt"]
+    },
+    "VendingSalesChunk": {
+      "title": "POS Sales Chunk",
+      "description": "Chunked array of POS sale rows to remain within Firestore document size limits.",
+      "type": "object",
+      "properties": {
+        "workspaceId": {
+          "type": "string",
+          "enum": ["default"]
+        },
+        "chunkIndex": {
+          "type": "integer"
+        },
+        "rows": {
+          "type": "array"
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["workspaceId", "chunkIndex", "rows", "updatedByUid", "updatedAt"]
+    },
+    "WorkspaceArchive": {
+      "title": "Workspace Archive Snapshot",
+      "description": "Archived monthly/period snapshot of receipts, bank statements, and POS sales.",
+      "type": "object",
+      "properties": {
+        "workspaceId": {
+          "type": "string",
+          "enum": ["default"]
+        },
+        "numericId": {
+          "type": "integer"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "periodStart": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "periodEnd": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "receiptsCount": {
+          "type": "integer"
+        },
+        "statementsCount": {
+          "type": "integer"
+        },
+        "salesCount": {
+          "type": "integer"
+        },
+        "receipts": {
+          "type": "array"
+        },
+        "statements": {
+          "type": "array"
+        },
+        "vending": {
+          "type": "object"
+        },
+        "archivedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "archivedByEmail": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "archivedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["workspaceId", "numericId", "label", "periodStart", "periodEnd", "receiptsCount", "statementsCount", "salesCount", "receipts", "statements", "vending", "archivedByUid", "archivedByEmail", "archivedAt"]
+    },
+    "CatalogProduct": {
+      "title": "Master Catalog Product",
+      "description": "Barcode-first retail SKU definition with selling price, cost price, min stock, and aliases.",
+      "type": "object",
+      "properties": {
+        "workspaceId": {
+          "type": "string",
+          "enum": ["default"]
+        },
+        "numericId": {
+          "type": "integer"
+        },
+        "skuCode": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "sizeLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "brand": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "categoryGroup": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "subCategory": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "uom": {
+          "type": "string",
+          "enum": ["pcs", "pack", "box", "kg", "g", "L"]
+        },
+        "defaultPack": {
+          "type": "integer"
+        },
+        "sellingPrice": {
+          "type": "number"
+        },
+        "costPrice": {
+          "type": "number"
+        },
+        "minStock": {
+          "type": "number"
+        },
+        "barcode": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "supplierAliases": {
+          "type": "array"
+        },
+        "vendingAliases": {
+          "type": "array"
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["workspaceId", "numericId", "skuCode", "name", "sizeLabel", "brand", "categoryGroup", "subCategory", "uom", "minStock", "barcode", "supplierAliases", "vendingAliases", "active", "notes", "updatedByUid", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Team user profiles and RBAC role assignments."
+    },
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/WorkspaceSetting" },
+      "description": "Named workspace configuration, RBAC/RACI matrices, branding, templates, settlements, and optimistic versions."
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditEntry" },
+      "description": "Immutable workspace audit trail entries."
+    },
+    "/receipts/{receiptId}": {
+      "schema": { "$ref": "#/entities/ReceiptRecord" },
+      "description": "Supplier receipts and credit notes."
+    },
+    "/statements/{statementId}": {
+      "schema": { "$ref": "#/entities/BankStatement" },
+      "description": "Parsed bank statements."
+    },
+    "/vending_meta/{metaId}": {
+      "schema": { "$ref": "#/entities/VendingWorkspaceMeta" },
+      "description": "POS stock adjustments, opening stock, SKU mappings, and import batch history."
+    },
+    "/vending_sales_chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/VendingSalesChunk" },
+      "description": "Chunked POS sales rows."
+    },
+    "/archives/{archiveId}": {
+      "schema": { "$ref": "#/entities/WorkspaceArchive" },
+      "description": "Archived monthly workspace snapshots."
+    },
+    "/products/{productId}": {
+      "schema": { "$ref": "#/entities/CatalogProduct" },
+      "description": "Master barcode-first retail product catalog."
+    }
+  }
+}
