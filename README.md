@@ -20,9 +20,12 @@ A retail back-office, costing, bank reconciliation, and stock control applicatio
    npm install
    npm run build
    ```
-4. *(Optional, for Gemini AI when online)* Copy `.env.example` to `.env` and set `GEMINI_API_KEY="your-key"`.
-5. Launch the app by double-clicking **`start.bat`** (Windows) or **`start.command`** (macOS), or running `NODE_ENV=production npm start` and opening `http://localhost:3000`.
-6. On the login screen, pick **Offline / Local PC** to create your first local Super Admin account, or **Online (Cloud)** to sign in with Google.
+4. *(Optional, for Gemini AI when online)* Launch **`Co-op Mart Control Panel.exe`** (after building via **`Build-Control-Panel-Exe.bat`**) or **`start.bat`** once to auto-create `.env`, then set `GEMINI_API_KEY="your-key"` if needed.
+5. **Windows Desktop `.exe` App with Icon (Recommended)**:
+   - Double-click **`Build-Control-Panel-Exe.bat`** (or **`Co-op Mart Control Panel.vbs`**) once to build **`Co-op Mart Control Panel.exe`** with the embedded app icon using Windows' built-in `.NET Framework` compiler (no extra downloads needed).
+   - Afterwards, double-click **`Co-op Mart Control Panel.exe`** anytime for the native Windows window + System Tray icon with **Start Server**, **Stop Server**, **Open App**, **Rebuild UI**, **Data Folder**, **Desktop Shortcut**, and live server logs.
+6. **Command-line / Batch alternative**: Double-click **`start.bat`** (Windows) or **`start.command`** (macOS) to launch directly, and double-click **`stop.bat`** on Windows to stop and close the background server.
+7. On the login screen, pick **Offline / Local PC** to create your first local Super Admin account, or **Online (Cloud)** to sign in with Google.
 
 ### Updating Code via `git pull` Without Losing Local Data
 `./data/` (`./data/workspace.db`), `*.db`, and `.env` are listed in `.gitignore`, so Git never overwrites your local SQLite database or secrets when pulling updates:
