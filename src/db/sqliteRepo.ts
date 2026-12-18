@@ -3,7 +3,11 @@ import fs from 'fs';
 import path from 'path';
 import { DatabaseSync } from 'node:sqlite';
 import { DEFAULT_CONFIG, DEFAULT_RACI, DEFAULT_RBAC, ROLE_LABELS } from '../services/rbacDefaults.ts';
-import { normalizeCategorySelection, normalizeUom } from '../services/retailTaxonomy.ts';
+import {
+  groupForSubCategory,
+  normalizeCategorySelection,
+  normalizeUom,
+} from '../services/retailTaxonomy.ts';
 import { buildCarryForwardVendingState } from '../services/stockCore.ts';
 import type {
   AccentTheme,
@@ -14,6 +18,7 @@ import type {
   BankStatementResult,
   CatalogProduct,
   CatalogProductInput,
+  CatalogProductUpdateField,
   DailyZReadSettlement,
   PosColumnMap,
   PosFormatType,
@@ -271,9 +276,18 @@ function sanitizeNonNegMoney(val: unknown): number {
   return Math.round(n * 100) / 100;
 }
 
+const NULL_TOKEN_RE =
+  /^(?:null|nil|none|n\/a|na|nan|undefined|-|--|—|–|#n\/a|#value!|#ref!|#name\?|#div\/0!|#null!)$/i;
+
+function isNullCellToken(val: unknown): boolean {
+  if (val === undefined || val === null) return true;
+  const s = String(val).trim();
+  return !s || NULL_TOKEN_RE.test(s);
+}
+
 function sanitizeOptionalPrice(val: unknown): number | null {
-  if (val === undefined || val === null || val === '') return null;
-  const n = typeof val === 'number' ? val : Number(val);
+  if (isNullCellToken(val)) return null;
+  const n = typeof val === 'number' ? val : Number(String(val).replace(/,/g, '').trim());
   if (!Number.isFinite(n) || n < 0) return null;
   return Math.round(n * 100) / 100;
 }
@@ -499,12 +513,38 @@ export function sanitizeDailySettlements(raw: unknown): DailyZReadSettlement[] {
   return out;
 }
 
+const VALID_PRODUCT_UPDATE_FIELDS = new Set<CatalogProductUpdateField>([
+  'skuCode',
+  'name',
+  'sizeLabel',
+  'brand',
+  'categoryGroup',
+  'subCategory',
+  'uom',
+  'defaultPack',
+  'sellingPrice',
+  'costPrice',
+  'minStock',
+  'barcode',
+  'supplierAliases',
+  'vendingAliases',
+  'active',
+  'notes',
+]);
+
+function cleanProductStr(raw: unknown, maxLen: number): string {
+  if (isNullCellToken(raw)) return '';
+  let s = String(raw).trim();
+  if (/^'[=+\-@]/.test(s)) s = s.slice(1).trim();
+  return s.slice(0, maxLen).trim();
+}
+
 function sanitizeAliasArray(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
   const seen = new Set<string>();
   const out: string[] = [];
   for (const item of raw.slice(0, 100)) {
-    const s = String(item || '').trim().slice(0, 160);
+    const s = cleanProductStr(item, 160);
     const k = s.toUpperCase();
     if (s && !seen.has(k)) {
       seen.add(k);
@@ -515,39 +555,50 @@ function sanitizeAliasArray(raw: unknown): string[] {
 }
 
 export function sanitizeCatalogProductInput(raw: CatalogProductInput): CatalogProductInput {
-  const cat = normalizeCategorySelection(raw.categoryGroup, raw.subCategory);
+  const cat = normalizeCategorySelection(
+    isNullCellToken(raw.categoryGroup) ? 'Other' : raw.categoryGroup,
+    isNullCellToken(raw.subCategory) ? 'Uncategorized' : raw.subCategory,
+  );
   let defaultPack: number | null = null;
-  if (raw.defaultPack !== undefined && raw.defaultPack !== null && raw.defaultPack !== ('' as unknown)) {
+  if (!isNullCellToken(raw.defaultPack)) {
     const p = Math.round(Number(raw.defaultPack));
     if (Number.isFinite(p) && p >= 1 && p <= 1000) defaultPack = p;
   }
   let minStock = 5;
-  if (raw.minStock !== undefined && raw.minStock !== null && raw.minStock !== ('' as unknown)) {
+  if (!isNullCellToken(raw.minStock)) {
     const m = Number(raw.minStock);
     if (Number.isFinite(m) && m >= 0 && m <= 100_000) {
       minStock = Math.round(m * 100) / 100;
     }
   }
+  const sizeLabel = cleanProductStr(raw.sizeLabel, 60) || 'Standard';
+  const validId =
+    typeof raw.id === 'number' && Number.isInteger(raw.id) && raw.id > 0
+      ? raw.id
+      : undefined;
+  const providedFields = Array.isArray(raw.providedFields)
+    ? raw.providedFields.filter((f) => VALID_PRODUCT_UPDATE_FIELDS.has(f))
+    : undefined;
+
   return {
-    skuCode: typeof raw.skuCode === 'string' ? raw.skuCode.trim().slice(0, 60) : '',
-    name: typeof raw.name === 'string' ? raw.name.trim().slice(0, 160) : '',
-    sizeLabel:
-      typeof raw.sizeLabel === 'string' && raw.sizeLabel.trim()
-        ? raw.sizeLabel.trim().slice(0, 60)
-        : 'Standard',
-    brand: typeof raw.brand === 'string' ? raw.brand.trim().slice(0, 80) : '',
-    categoryGroup: cat.group,
-    subCategory: cat.subCategory,
-    uom: normalizeUom(raw.uom),
+    ...(validId ? { id: validId } : {}),
+    ...(providedFields ? { providedFields } : {}),
+    skuCode: cleanProductStr(raw.skuCode, 60),
+    name: cleanProductStr(raw.name, 160),
+    sizeLabel,
+    brand: cleanProductStr(raw.brand, 80),
+    categoryGroup: String(cat.group).slice(0, 60) as CatalogProduct['categoryGroup'],
+    subCategory: String(cat.subCategory).slice(0, 80) as CatalogProduct['subCategory'],
+    uom: normalizeUom(isNullCellToken(raw.uom) ? 'pcs' : raw.uom),
     defaultPack,
     sellingPrice: sanitizeOptionalPrice(raw.sellingPrice),
     costPrice: sanitizeOptionalPrice(raw.costPrice),
     minStock,
-    barcode: typeof raw.barcode === 'string' ? raw.barcode.trim().slice(0, 80) : '',
+    barcode: cleanProductStr(raw.barcode, 80),
     supplierAliases: sanitizeAliasArray(raw.supplierAliases),
     vendingAliases: sanitizeAliasArray(raw.vendingAliases),
     active: raw.active !== false,
-    notes: typeof raw.notes === 'string' ? raw.notes.trim().slice(0, 400) : '',
+    notes: cleanProductStr(raw.notes, 400),
   };
 }
 
@@ -2195,16 +2246,19 @@ export function bulkImportLocalProducts(
   return runWithTx(() => {
     const db = getDb();
     const existing = listLocalProducts();
+    const byId = new Map<number, CatalogProduct>();
     const byKey = new Map<string, CatalogProduct>();
     const byBarcode = new Map<string, CatalogProduct>();
     const bySku = new Map<string, CatalogProduct>();
-    existing.forEach((p) => {
+    const indexProduct = (p: CatalogProduct) => {
+      if (p.id > 0) byId.set(p.id, p);
       byKey.set(`${normProdKey(p.name)}::${normProdKey(p.sizeLabel || 'Standard')}`, p);
       const bc = (p.barcode || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
       if (bc.length >= 4) byBarcode.set(bc, p);
       const sku = normProdKey(p.skuCode || '');
       if (sku) bySku.set(sku, p);
-    });
+    };
+    existing.forEach(indexProduct);
 
     const insStmt = db.prepare(
       `INSERT INTO local_products (sku_code, name, size_label, brand, category_group, sub_category, uom, default_pack, selling_price, cost_price, min_stock, barcode, supplier_aliases_json, vending_aliases_json, active, notes, created_at, updated_at)
@@ -2212,15 +2266,16 @@ export function bulkImportLocalProducts(
     );
     const updStmt = db.prepare(
       `UPDATE local_products SET
-        sku_code = ?, brand = ?, category_group = ?, sub_category = ?, uom = ?,
+        sku_code = ?, name = ?, size_label = ?, brand = ?, category_group = ?, sub_category = ?, uom = ?,
         default_pack = ?, selling_price = ?, cost_price = ?, min_stock = ?, barcode = ?,
-        supplier_aliases_json = ?, vending_aliases_json = ?, notes = ?, updated_at = ?
+        supplier_aliases_json = ?, vending_aliases_json = ?, active = ?, notes = ?, updated_at = ?
        WHERE id = ?`,
     );
 
     const now = new Date().toISOString();
     let createdCount = 0;
     let updatedCount = 0;
+    const seenUpdatedIds = new Set<number>();
 
     for (const rawItem of items) {
       const item = sanitizeCatalogProductInput(rawItem);
@@ -2229,38 +2284,136 @@ export function bulkImportLocalProducts(
       const key = `${normProdKey(item.name)}::${normProdKey(sizeLabel)}`;
       const bc = (item.barcode || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
       const sku = normProdKey(item.skuCode || '');
-      const match =
+
+      let match =
         (bc.length >= 4 ? byBarcode.get(bc) : undefined) ||
         (sku ? bySku.get(sku) : undefined) ||
         byKey.get(key);
+      if (!match && item.id && item.id > 0) {
+        const idCand = byId.get(item.id);
+        if (idCand && normProdKey(idCand.name) === normProdKey(item.name)) {
+          match = idCand;
+        }
+      }
+
       const cat = normalizeCategorySelection(item.categoryGroup, item.subCategory);
 
       if (match && match.id > 0) {
-        const nextSup = mergeAliasLists(match.supplierAliases, item.supplierAliases || []);
-        const nextVend = mergeAliasLists(match.vendingAliases, item.vendingAliases || []);
-        const nextCat =
-          match.categoryGroup !== 'Other'
-            ? { group: match.categoryGroup, subCategory: match.subCategory }
-            : cat;
-        const nextSub = match.subCategory !== 'Uncategorized' ? match.subCategory : nextCat.subCategory;
+        const hasProvided = Array.isArray(item.providedFields);
+        const hasField = (f: CatalogProductUpdateField) =>
+          hasProvided && item.providedFields!.includes(f);
+
+        let merged: {
+          skuCode: string;
+          name: string;
+          sizeLabel: string;
+          brand: string;
+          categoryGroup: CatalogProduct['categoryGroup'];
+          subCategory: CatalogProduct['subCategory'];
+          uom: CatalogProduct['uom'];
+          defaultPack: number | null;
+          sellingPrice: number | null;
+          costPrice: number | null;
+          minStock: number;
+          barcode: string;
+          supplierAliases: string[];
+          vendingAliases: string[];
+          active: boolean;
+          notes: string;
+        };
+
+        if (hasProvided) {
+          let nextGroup = match.categoryGroup;
+          let nextSub = match.subCategory;
+          if (hasField('subCategory') && cat.subCategory !== 'Uncategorized') {
+            nextGroup = cat.group;
+            nextSub = cat.subCategory;
+          } else if (hasField('subCategory') && cat.subCategory === 'Uncategorized') {
+            nextGroup = hasField('categoryGroup') ? cat.group : match.categoryGroup;
+            nextSub = 'Uncategorized';
+          } else if (hasField('categoryGroup')) {
+            nextGroup = cat.group;
+            nextSub =
+              match.subCategory !== 'Uncategorized' && groupForSubCategory(match.subCategory) === cat.group
+                ? match.subCategory
+                : 'Uncategorized';
+          }
+
+          merged = {
+            skuCode: hasField('skuCode') ? (item.skuCode || '') : match.skuCode,
+            name: hasField('name') ? item.name : match.name,
+            sizeLabel: hasField('sizeLabel') ? sizeLabel : (match.sizeLabel || 'Standard'),
+            brand: hasField('brand') ? (item.brand || '') : match.brand,
+            categoryGroup: nextGroup,
+            subCategory: nextSub,
+            uom: hasField('uom') ? normalizeUom(item.uom) : match.uom,
+            defaultPack: hasField('defaultPack') ? (item.defaultPack ?? null) : (match.defaultPack ?? null),
+            sellingPrice: hasField('sellingPrice') ? (item.sellingPrice ?? null) : (match.sellingPrice ?? null),
+            costPrice: hasField('costPrice') ? (item.costPrice ?? null) : (match.costPrice ?? null),
+            minStock: hasField('minStock') && typeof item.minStock === 'number' ? item.minStock : match.minStock,
+            barcode: hasField('barcode') ? (item.barcode || '') : match.barcode,
+            supplierAliases: hasField('supplierAliases')
+              ? mergeAliasLists([], item.supplierAliases || [])
+              : match.supplierAliases,
+            vendingAliases: hasField('vendingAliases')
+              ? mergeAliasLists([], item.vendingAliases || [])
+              : match.vendingAliases,
+            active: hasField('active') ? (item.active !== false) : match.active,
+            notes: hasField('notes') ? (item.notes || '') : match.notes,
+          };
+        } else {
+          const nextSup = mergeAliasLists(match.supplierAliases, item.supplierAliases || []);
+          const nextVend = mergeAliasLists(match.vendingAliases, item.vendingAliases || []);
+          const nextCat =
+            match.categoryGroup !== 'Other'
+              ? { group: match.categoryGroup, subCategory: match.subCategory }
+              : cat;
+          const nextSub = match.subCategory !== 'Uncategorized' ? match.subCategory : nextCat.subCategory;
+          merged = {
+            skuCode: match.skuCode || item.skuCode || '',
+            name: match.name,
+            sizeLabel: match.sizeLabel || 'Standard',
+            brand: match.brand || item.brand || '',
+            categoryGroup: nextCat.group,
+            subCategory: nextSub,
+            uom: item.uom ? normalizeUom(item.uom) : match.uom,
+            defaultPack: item.defaultPack ?? match.defaultPack ?? null,
+            sellingPrice: item.sellingPrice ?? match.sellingPrice ?? null,
+            costPrice: item.costPrice ?? match.costPrice ?? null,
+            minStock: typeof item.minStock === 'number' ? item.minStock : match.minStock,
+            barcode: match.barcode || item.barcode || '',
+            supplierAliases: nextSup,
+            vendingAliases: nextVend,
+            active: match.active,
+            notes: match.notes || item.notes || '',
+          };
+        }
+
         updStmt.run(
-          match.skuCode || item.skuCode || '',
-          match.brand || item.brand || '',
-          nextCat.group,
-          nextSub,
-          item.uom ? normalizeUom(item.uom) : match.uom,
-          item.defaultPack ?? match.defaultPack ?? null,
-          item.sellingPrice ?? match.sellingPrice ?? null,
-          item.costPrice ?? match.costPrice ?? null,
-          typeof item.minStock === 'number' ? item.minStock : match.minStock,
-          match.barcode || item.barcode || '',
-          JSON.stringify(nextSup),
-          JSON.stringify(nextVend),
-          match.notes || item.notes || '',
+          merged.skuCode,
+          merged.name,
+          merged.sizeLabel,
+          merged.brand,
+          merged.categoryGroup,
+          merged.subCategory,
+          merged.uom,
+          merged.defaultPack,
+          merged.sellingPrice,
+          merged.costPrice,
+          merged.minStock,
+          merged.barcode,
+          JSON.stringify(merged.supplierAliases),
+          JSON.stringify(merged.vendingAliases),
+          merged.active ? 1 : 0,
+          merged.notes,
           now,
           match.id,
         );
-        updatedCount += 1;
+        if (!seenUpdatedIds.has(match.id)) {
+          seenUpdatedIds.add(match.id);
+          updatedCount += 1;
+        }
+        indexProduct({ ...match, ...merged });
       } else {
         const res = insStmt.run(
           item.skuCode || '',
@@ -2303,9 +2456,7 @@ export function bulkImportLocalProducts(
           createdAt: now,
           updatedAt: now,
         };
-        byKey.set(key, placeholder);
-        if (bc.length >= 4) byBarcode.set(bc, placeholder);
-        if (sku) bySku.set(sku, placeholder);
+        indexProduct(placeholder);
         createdCount += 1;
       }
     }

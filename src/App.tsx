@@ -511,7 +511,7 @@ export default function App() {
 
       try {
         const boot = await fetchWorkspaceBootstrap();
-        if (!active) return;
+        if (!active || auth.currentUser?.uid !== fbUser.uid) return;
         await hydrateWorkspaceFromBoot(boot, isActive, 'Cloud');
       } catch (err: unknown) {
         if (!active) return;
@@ -619,6 +619,7 @@ export default function App() {
       return;
     }
     if (!session || !rbac[session.role]?.['act.edit']) return;
+    if (appMode !== 'local' && !auth.currentUser) return;
     dirtyDomainsRef.current.add('receipts');
     if (conflictDomainRef.current === 'receipts') return;
     if (syncHideTimerRef.current) {
@@ -632,10 +633,11 @@ export default function App() {
       visible: true,
     });
     const t = window.setTimeout(() => {
+      if (getAppMode() !== 'local' && !auth.currentUser) return;
       runReceiptCloudSync(receipts);
     }, 700);
     return () => window.clearTimeout(t);
-  }, [receipts, session, rbac, runReceiptCloudSync]);
+  }, [receipts, session, appMode, rbac, runReceiptCloudSync]);
 
   // Debounced persist statements (Cloud Firestore + local cache)
   useEffect(() => {
@@ -645,9 +647,11 @@ export default function App() {
       return;
     }
     if (!session || !rbac[session.role]?.['act.edit']) return;
+    if (appMode !== 'local' && !auth.currentUser) return;
     dirtyDomainsRef.current.add('statements');
     if (conflictDomainRef.current === 'statements') return;
     const t = window.setTimeout(() => {
+      if (getAppMode() !== 'local' && !auth.currentUser) return;
       persistStatements(statements).catch(() => {});
       syncStatementsToCloud(statements, versionsRef.current.statements)
         .then((res) => {
@@ -673,7 +677,7 @@ export default function App() {
         });
     }, 600);
     return () => window.clearTimeout(t);
-  }, [statements, session, rbac, notify]);
+  }, [statements, session, appMode, rbac, notify]);
 
   // Debounced persist vending workspace (Cloud Firestore)
   useEffect(() => {
@@ -683,9 +687,11 @@ export default function App() {
       return;
     }
     if (!session || !rbac[session.role]?.['act.edit']) return;
+    if (appMode !== 'local' && !auth.currentUser) return;
     dirtyDomainsRef.current.add('vending');
     if (conflictDomainRef.current === 'vending') return;
     const t = window.setTimeout(() => {
+      if (getAppMode() !== 'local' && !auth.currentUser) return;
       syncVendingToCloud(vendingData, versionsRef.current.vending)
         .then((res) => {
           versionsRef.current = { ...versionsRef.current, vending: res.version };
@@ -710,7 +716,7 @@ export default function App() {
         });
     }, 600);
     return () => window.clearTimeout(t);
-  }, [vendingData, session, rbac, notify]);
+  }, [vendingData, session, appMode, rbac, notify]);
 
   // Background version polling so multi-user edits sync seamlessly or surface safe merge banners
   useEffect(() => {
@@ -720,6 +726,7 @@ export default function App() {
 
     const checkRemoteVersions = async () => {
       if (cancelled || checking || !cloudHydratedRef.current) return;
+      if (appMode !== 'local' && !auth.currentUser) return;
       checking = true;
       try {
         const remote = await fetchWorkspaceVersions();
@@ -826,7 +833,7 @@ export default function App() {
       window.clearInterval(timer);
       window.removeEventListener('focus', onFocus);
     };
-  }, [session?.userId, ready, hydrateReceiptsWithBlobs]);
+  }, [appMode, session?.userId, ready, hydrateReceiptsWithBlobs]);
 
   const logEvent = useCallback(
     (
@@ -899,12 +906,14 @@ export default function App() {
           'WARNING',
         );
         if (appMode === 'local') {
+          cloudHydratedRef.current = false;
           void logoutLocalAccount()
             .catch(() => {})
             .finally(() => {
               void resetClientWorkspaceState(() => true);
             });
         } else {
+          cloudHydratedRef.current = false;
           signOut(auth).catch(() => {});
         }
         notify('Session timed out due to inactivity.', 'bad');
@@ -989,6 +998,8 @@ export default function App() {
 
   const handleSelectAppMode = (nextMode: AppMode) => {
     setAuthError(null);
+    cloudHydratedRef.current = false;
+    setSession(null);
     setAppMode(nextMode);
   };
 
@@ -1043,11 +1054,13 @@ export default function App() {
       ).catch(() => {});
     }
     setShowProfile(false);
+    cloudHydratedRef.current = false;
     if (appMode === 'local') {
       await logoutLocalAccount().catch(() => {});
       await resetClientWorkspaceState(() => true);
     } else {
       await signOut(auth).catch(() => {});
+      await resetClientWorkspaceState(() => true);
     }
   };
 

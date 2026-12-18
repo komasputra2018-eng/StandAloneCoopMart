@@ -2,6 +2,7 @@ import ExcelJS from 'exceljs';
 import type {
   CatalogProduct,
   CatalogProductInput,
+  CatalogProductUpdateField,
   MemoryItem,
   ProductCategoryGroup,
   ProductSubCategory,
@@ -38,6 +39,7 @@ import {
 } from './retailTaxonomy.ts';
 import { classifyReportProduct } from './reportKpiLogic.ts';
 import {
+  buildCsv,
   buildXlsx,
   round2,
   triggerDownload,
@@ -393,34 +395,76 @@ export function collectLegacyProductCandidates(params: {
   );
 }
 
+const VALID_CATALOG_FIELDS = new Set<CatalogProductUpdateField>([
+  'skuCode',
+  'name',
+  'sizeLabel',
+  'brand',
+  'categoryGroup',
+  'subCategory',
+  'uom',
+  'defaultPack',
+  'sellingPrice',
+  'costPrice',
+  'minStock',
+  'barcode',
+  'supplierAliases',
+  'vendingAliases',
+  'active',
+  'notes',
+]);
+
+const NULLISH_CELL_RE =
+  /^(?:null|nil|none|n\/a|na|nan|undefined|-|--|—|–|#n\/a|#value!|#ref!|#name\?|#div\/0!|#null!)$/i;
+
+export function isNullishCatalogToken(raw: unknown): boolean {
+  if (raw == null) return true;
+  const s = String(raw).trim();
+  return !s || NULLISH_CELL_RE.test(s);
+}
+
+function cleanBoundedString(raw: unknown, maxLen: number): string {
+  if (isNullishCatalogToken(raw)) return '';
+  let s = String(raw).trim();
+  // Unwrap CSV formula neutralization prefix added by buildCsv when exporting
+  if (/^'[=+\-@]/.test(s)) s = s.slice(1).trim();
+  return s.slice(0, maxLen).trim();
+}
+
 export function sanitizeProductInputClient(
   raw: CatalogProductInput,
 ): CatalogProductInput {
-  const name = String(raw.name || '').trim();
-  const sz = normalizeCatalogSizeLabel(raw.sizeLabel);
+  const name = cleanBoundedString(raw.name, 160);
+  const rawSize = cleanBoundedString(raw.sizeLabel, 60);
+  const sz = normalizeCatalogSizeLabel(rawSize || 'Standard');
+  const safeSizeLabel = sz.sizeLabel.slice(0, 60).trim() || 'Standard';
   const { group, subCategory } = normalizeCategorySelection(
-    raw.categoryGroup,
-    raw.subCategory,
+    isNullishCatalogToken(raw.categoryGroup) ? 'Other' : raw.categoryGroup,
+    isNullishCatalogToken(raw.subCategory) ? 'Uncategorized' : raw.subCategory,
   );
-  const packNum =
-    raw.defaultPack != null && Number.isFinite(Number(raw.defaultPack)) && Number(raw.defaultPack) > 0
-      ? Math.round(Number(raw.defaultPack))
-      : null;
+  let packNum: number | null = null;
+  if (raw.defaultPack != null && !isNullishCatalogToken(raw.defaultPack)) {
+    const p = Math.round(Number(raw.defaultPack));
+    if (Number.isFinite(p) && p >= 1 && p <= 1000) packNum = p;
+  }
   const optPrice = (v: unknown): number | null => {
-    if (v == null || v === '') return null;
+    if (v == null || v === '' || isNullishCatalogToken(v)) return null;
     const n = Number(v);
     return Number.isFinite(n) && n >= 0 ? round2(n) : null;
   };
-  const minStockNum =
-    raw.minStock != null && Number.isFinite(Number(raw.minStock)) && Number(raw.minStock) >= 0
-      ? Math.round(Number(raw.minStock))
-      : 5;
+  let minStockNum = 5;
+  if (raw.minStock != null && !isNullishCatalogToken(raw.minStock)) {
+    const m = Number(raw.minStock);
+    if (Number.isFinite(m) && m >= 0 && m <= 100_000) {
+      minStockNum = round2(m);
+    }
+  }
 
   const dedupeStrings = (arr: string[] | undefined) => {
     const seen = new Set<string>();
     const out: string[] = [];
-    (arr || []).forEach((s) => {
-      const t = String(s || '').trim();
+    (arr || []).slice(0, 100).forEach((s) => {
+      const t = cleanBoundedString(s, 160);
       const k = normCatalogText(t);
       if (t && k && !seen.has(k)) {
         seen.add(k);
@@ -430,23 +474,33 @@ export function sanitizeProductInputClient(
     return out;
   };
 
+  const validId =
+    typeof raw.id === 'number' && Number.isInteger(raw.id) && raw.id > 0
+      ? raw.id
+      : undefined;
+  const providedFields = Array.isArray(raw.providedFields)
+    ? raw.providedFields.filter((f) => VALID_CATALOG_FIELDS.has(f))
+    : undefined;
+
   return {
-    skuCode: String(raw.skuCode || '').trim(),
+    ...(validId ? { id: validId } : {}),
+    ...(providedFields ? { providedFields } : {}),
+    skuCode: cleanBoundedString(raw.skuCode, 60),
     name,
-    sizeLabel: sz.sizeLabel,
-    brand: String(raw.brand || '').trim(),
-    categoryGroup: group,
-    subCategory,
-    uom: normalizeUom(raw.uom),
+    sizeLabel: safeSizeLabel,
+    brand: cleanBoundedString(raw.brand, 80),
+    categoryGroup: group.slice(0, 60) as ProductCategoryGroup,
+    subCategory: subCategory.slice(0, 80) as ProductSubCategory,
+    uom: normalizeUom(isNullishCatalogToken(raw.uom) ? 'pcs' : raw.uom),
     defaultPack: packNum,
     sellingPrice: optPrice(raw.sellingPrice),
     costPrice: optPrice(raw.costPrice),
     minStock: minStockNum,
-    barcode: String(raw.barcode || '').trim(),
+    barcode: cleanBoundedString(raw.barcode, 80),
     supplierAliases: dedupeStrings(raw.supplierAliases),
     vendingAliases: dedupeStrings(raw.vendingAliases),
     active: raw.active !== false,
-    notes: String(raw.notes || '').trim(),
+    notes: cleanBoundedString(raw.notes, 400),
   };
 }
 
@@ -579,8 +633,12 @@ export function collectUnlinkedVendingNames(params: {
 
 function cellText(v: unknown): string {
   if (v == null) return '';
+  if (v instanceof Date) {
+    return Number.isNaN(v.getTime()) ? '' : v.toISOString().slice(0, 10);
+  }
   if (typeof v === 'object') {
     const obj = v as Record<string, unknown>;
+    if ('error' in obj) return '';
     if ('result' in obj) return cellText(obj.result);
     if ('text' in obj) return String(obj.text ?? '').trim();
     if ('richText' in obj && Array.isArray(obj.richText)) {
@@ -590,14 +648,72 @@ function cellText(v: unknown): string {
   return String(v).trim();
 }
 
-export async function parseCatalogImportXlsx(file: File): Promise<{
+function parseDelimitedText(text: string): string[][] {
+  const clean = text.replace(/^\uFEFF/, '');
+  const firstLine = clean.split(/\r?\n/).find((l) => l.trim().length > 0) || '';
+  const hasComma = firstLine.includes(',');
+  if (!hasComma && (firstLine.includes(';') || firstLine.includes('\t'))) {
+    const delim = firstLine.includes('\t') ? '\t' : ';';
+    const rows: string[][] = [];
+    let row: string[] = [];
+    let field = '';
+    let inQ = false;
+    for (let i = 0; i < clean.length; i++) {
+      const c = clean[i];
+      if (inQ) {
+        if (c === '"') {
+          if (clean[i + 1] === '"') {
+            field += '"';
+            i++;
+          } else {
+            inQ = false;
+          }
+        } else {
+          field += c;
+        }
+      } else if (c === '"') {
+        inQ = true;
+      } else if (c === delim) {
+        row.push(field.trim());
+        field = '';
+      } else if (c === '\n' || c === '\r') {
+        if (c === '\r' && clean[i + 1] === '\n') i++;
+        row.push(field.trim());
+        if (row.some((x) => x !== '')) rows.push(row);
+        row = [];
+        field = '';
+      } else {
+        field += c;
+      }
+    }
+    if (field !== '' || row.length) {
+      row.push(field.trim());
+      if (row.some((x) => x !== '')) rows.push(row);
+    }
+    return rows;
+  }
+  return parseCsvMatrix(clean);
+}
+
+export interface CatalogImportParseResult {
   items: CatalogProductInput[];
   skippedRows: number;
+  skippedReasons: Array<{ rowNum: number; reason: string }>;
+  warnings: Array<{ rowNum: number; name: string; message: string }>;
   headersFound: string[];
-}> {
+  recognizedColumns: string[];
+}
+
+export async function parseCatalogImportXlsx(file: File): Promise<CatalogImportParseResult> {
+  if (/\.xls$/i.test(file.name)) {
+    throw new Error(
+      'Legacy .xls binary format is not supported. Please save the spreadsheet as .xlsx or .csv and upload again.',
+    );
+  }
+
   let matrix: string[][] = [];
-  if (/\.csv$/i.test(file.name)) {
-    matrix = parseCsvMatrix(await file.text());
+  if (/\.csv$/i.test(file.name) || file.type === 'text/csv') {
+    matrix = parseDelimitedText(await file.text());
   } else {
     const wb = new ExcelJS.Workbook();
     await wb.xlsx.load(await file.arrayBuffer());
@@ -614,11 +730,27 @@ export async function parseCatalogImportXlsx(file: File): Promise<{
   }
 
   if (matrix.length < 2) {
-    return { items: [], skippedRows: 0, headersFound: [] };
+    return {
+      items: [],
+      skippedRows: 0,
+      skippedReasons: [],
+      warnings: [],
+      headersFound: matrix[0] || [],
+      recognizedColumns: [],
+    };
   }
 
-  const rawHeaders = matrix[0].map((h) => h.trim());
-  const lower = rawHeaders.map((h) => h.toLowerCase());
+  const nameHeaderRx = /^(?:product\s*name|canonical\s*product\s*name|item\s*name|name|product|description)$/i;
+  let headerRowIdx = 0;
+  for (let rIdx = 0; rIdx < Math.min(5, matrix.length - 1); rIdx++) {
+    if (matrix[rIdx].some((cell) => nameHeaderRx.test(cell.trim()))) {
+      headerRowIdx = rIdx;
+      break;
+    }
+  }
+
+  const rawHeaders = matrix[headerRowIdx].map((h) => h.trim());
+  const lower = rawHeaders.map((h) => h.toLowerCase().replace(/\s+/g, ' ').trim());
   const findCol = (patterns: RegExp[]): number => {
     for (const rx of patterns) {
       const idx = lower.findIndex((h) => h && rx.test(h));
@@ -627,72 +759,276 @@ export async function parseCatalogImportXlsx(file: File): Promise<{
     return -1;
   };
 
-  const cSku = findCol([/^sku\s*code$|^sku$|^item\s*code$/]);
-  const cName = findCol([/^(?:product\s*name|item\s*name|name|product|description)$/]);
-  const cSize = findCol([/^size\s*\/?\s*weight$|^size$|^weight$|^pack\s*size$/]);
+  const cId = findCol([/^(?:id|product\s*id|catalog\s*id)$/]);
+  const cSku = findCol([/^(?:sku\s*code|internal\s*sku\s*code|sku|item\s*code)$/]);
+  const cName = findCol([/^(?:product\s*name|canonical\s*product\s*name|item\s*name|name|product|description)$/]);
+  const cSize = findCol([/^(?:size\s*\/?\s*weight|size|weight|pack\s*size|variant)$/]);
   const cBrand = findCol([/^brand$/]);
   const cDept = findCol([/^(?:department|category\s*group|dept|group|category)$/]);
-  const cSub = findCol([/^sub-?category$|^sub\s*group$/]);
-  const cUom = findCol([/^uom$|^unit$|^unit\s*of\s*measure$/]);
-  const cPack = findCol([/^default\s*pack$|^pack$|^units\s*per\s*pack$/]);
-  const cSell = findCol([/^selling\s*price|^retail\s*price|^rsp$|^price$/]);
-  const cCost = findCol([/^cost\s*price|^cost$|^unit\s*cost$/]);
-  const cMin = findCol([/^min\s*stock|^reorder\s*(?:level|threshold|min)$|^par\s*level$/]);
-  const cBarcode = findCol([/^barcode|^ean|^upc|^gtin$/]);
-  const cStatus = findCol([/^status$|^active$/]);
-  const cSupAlias = findCol([/supplier\s*alias/]);
-  const cPosAlias = findCol([/(?:pos|vending)\s*alias/]);
+  const cSub = findCol([/^(?:sub-?category|sub\s*group|subcategory)$/]);
+  const cUom = findCol([/^(?:uom|unit|unit\s*of\s*measure)$/]);
+  const cPack = findCol([/^(?:default\s*pack|default\s*units\s*\/?\s*pack|pack|units\s*per\s*pack)$/]);
+  const cSell = findCol([/^(?:selling\s*price|retail\s*price|rsp|unit\s*price|price)(?:\s*\(.*\))?$/]);
+  const cCost = findCol([/^(?:cost\s*price|cost|unit\s*cost)(?:\s*\(.*\))?$/]);
+  const cMin = findCol([/^(?:min\s*stock|min\s*stock\s*alert|reorder\s*(?:level|threshold|min)|par\s*level)(?:\s*\(.*\))?$/]);
+  const cBarcode = findCol([/^(?:barcode|ean|upc|gtin)(?:\s*\(.*\))?$/]);
+  const cStatus = findCol([/^(?:status|active)$/]);
+  const cSupAlias = findCol([/supplier.*alias/]);
+  const cPosAlias = findCol([/(?:pos|vending).*alias/]);
   const cNotes = findCol([/^notes?$/]);
 
   if (cName < 0) {
-    return { items: [], skippedRows: matrix.length - 1, headersFound: rawHeaders };
+    return {
+      items: [],
+      skippedRows: Math.max(0, matrix.length - headerRowIdx - 1),
+      skippedReasons: [
+        {
+          rowNum: headerRowIdx + 1,
+          reason: 'Required column "Product Name" (or "Name") was not found in the header row.',
+        },
+      ],
+      warnings: [],
+      headersFound: rawHeaders,
+      recognizedColumns: [],
+    };
   }
 
-  const splitAliases = (raw: string): string[] =>
-    raw
-      .split(/[,\n;|]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
+  const recognizedColumns = [
+    cId >= 0 ? rawHeaders[cId] : null,
+    cSku >= 0 ? rawHeaders[cSku] : null,
+    cBarcode >= 0 ? rawHeaders[cBarcode] : null,
+    rawHeaders[cName],
+    cSize >= 0 ? rawHeaders[cSize] : null,
+    cBrand >= 0 ? rawHeaders[cBrand] : null,
+    cDept >= 0 ? rawHeaders[cDept] : null,
+    cSub >= 0 ? rawHeaders[cSub] : null,
+    cUom >= 0 ? rawHeaders[cUom] : null,
+    cPack >= 0 ? rawHeaders[cPack] : null,
+    cSell >= 0 ? rawHeaders[cSell] : null,
+    cCost >= 0 ? rawHeaders[cCost] : null,
+    cMin >= 0 ? rawHeaders[cMin] : null,
+    cStatus >= 0 ? rawHeaders[cStatus] : null,
+    cSupAlias >= 0 ? rawHeaders[cSupAlias] : null,
+    cPosAlias >= 0 ? rawHeaders[cPosAlias] : null,
+    cNotes >= 0 ? rawHeaders[cNotes] : null,
+  ].filter((x): x is string => Boolean(x));
 
-  const parseOptFloat = (raw: string): number | null => {
-    const cleaned = raw.replace(/[^\d.-]/g, '');
-    if (!cleaned) return null;
-    const n = parseFloat(cleaned);
-    return Number.isFinite(n) && n >= 0 ? round2(n) : null;
+  const splitAliases = (raw: string): string[] => {
+    if (isNullishCatalogToken(raw)) return [];
+    let unescaped = raw.trim();
+    if (/^'[=+\-@]/.test(unescaped)) unescaped = unescaped.slice(1).trim();
+    return unescaped
+      .split(/[,\n;|]+/)
+      .map((s) => cleanBoundedString(s, 160))
+      .filter(Boolean);
   };
+
+  const parseOptFloatField = (
+    raw: string,
+    opts?: { integer?: boolean; min?: number; max?: number },
+  ): { value: number | null; invalidReason?: string } => {
+    const trimmed = String(raw || '').trim();
+    if (isNullishCatalogToken(trimmed)) return { value: null };
+    let cleaned = trimmed.replace(/^(?:RM|USD|SGD|\$|MYR)\s*/i, '').replace(/,/g, '').trim();
+    if (/^'[=+\-@]/.test(cleaned)) cleaned = cleaned.slice(1).trim();
+    if (!/^[+-]?\d+(?:\.\d+)?$/.test(cleaned)) {
+      return { value: null, invalidReason: `"${trimmed}" is not a valid number` };
+    }
+    const n = Number(cleaned);
+    if (!Number.isFinite(n)) {
+      return { value: null, invalidReason: `"${trimmed}" is not finite` };
+    }
+    const min = opts?.min ?? 0;
+    const max = opts?.max ?? Number.MAX_SAFE_INTEGER;
+    if (n < min || n > max) {
+      return {
+        value: null,
+        invalidReason: `${n} is outside valid range (${min}–${max})`,
+      };
+    }
+    return { value: opts?.integer ? Math.round(n) : round2(n) };
+  };
+
+  const KNOWN_UOM_INPUTS = new Set([
+    'pcs',
+    'pc',
+    'piece',
+    'pieces',
+    'unit',
+    'units',
+    'pack',
+    'pkt',
+    'pck',
+    'box',
+    'ctn',
+    'carton',
+    'case',
+    'kg',
+    'kilo',
+    'kilogram',
+    'g',
+    'gm',
+    'gram',
+    'grams',
+    'l',
+    'ltr',
+    'liter',
+    'litre',
+  ]);
 
   const items: CatalogProductInput[] = [];
   let skippedRows = 0;
+  const skippedReasons: Array<{ rowNum: number; reason: string }> = [];
+  const warnings: Array<{ rowNum: number; name: string; message: string }> = [];
 
-  for (let i = 1; i < matrix.length && items.length < 5000; i++) {
+  for (let i = headerRowIdx + 1; i < matrix.length && items.length < 5000; i++) {
+    const rowNum = i + 1;
     const r = matrix[i];
-    const name = (r[cName] || '').trim();
+    const rawName = (r[cName] || '').trim();
+    const name = cleanBoundedString(rawName, 160);
     if (!name) {
       skippedRows += 1;
+      skippedReasons.push({
+        rowNum,
+        reason: rawName
+          ? `Row ${rowNum}: Product Name ("${rawName}") cannot be null/blank`
+          : `Row ${rowNum}: Empty Product Name`,
+      });
       continue;
     }
-    const rawDept = cDept >= 0 ? r[cDept] : '';
-    const rawSub = cSub >= 0 ? r[cSub] : '';
+
+    if (rawName.length > 160) {
+      warnings.push({
+        rowNum,
+        name,
+        message: 'Product Name exceeded 160 characters and was truncated.',
+      });
+    }
+
+    const rowProvidedFields: CatalogProductUpdateField[] = ['name'];
+    if (cSku >= 0) rowProvidedFields.push('skuCode');
+    if (cSize >= 0) rowProvidedFields.push('sizeLabel');
+    if (cBrand >= 0) rowProvidedFields.push('brand');
+    if (cDept >= 0) rowProvidedFields.push('categoryGroup');
+    if (cSub >= 0) rowProvidedFields.push('subCategory');
+    if (cPack >= 0) rowProvidedFields.push('defaultPack');
+    if (cSell >= 0) rowProvidedFields.push('sellingPrice');
+    if (cCost >= 0) rowProvidedFields.push('costPrice');
+    if (cBarcode >= 0) rowProvidedFields.push('barcode');
+    if (cSupAlias >= 0) rowProvidedFields.push('supplierAliases');
+    if (cPosAlias >= 0) rowProvidedFields.push('vendingAliases');
+    if (cNotes >= 0) rowProvidedFields.push('notes');
+
+    // Optional exported ID for matching edited exports safely
+    let parsedId: number | undefined;
+    if (cId >= 0 && !isNullishCatalogToken(r[cId])) {
+      const nId = Number(String(r[cId]).replace(/,/g, '').trim());
+      if (Number.isInteger(nId) && nId > 0) parsedId = nId;
+    }
+
+    const rawDept = cDept >= 0 ? cleanBoundedString(r[cDept], 60) : '';
+    const rawSub = cSub >= 0 ? cleanBoundedString(r[cSub], 80) : '';
     const dept = normalizeDepartment(rawDept);
     const sub = normalizeSubCategory(rawSub);
-    const packVal = cPack >= 0 ? parseOptFloat(r[cPack] || '') : null;
-    const minVal = cMin >= 0 ? parseOptFloat(r[cMin] || '') : null;
-    const stRaw = cStatus >= 0 ? (r[cStatus] || '').trim().toLowerCase() : '';
-    const active = !stRaw || !/^(?:inactive|archived|disabled|false|no|0)$/.test(stRaw);
+
+    let uomVal: UomUnit = 'pcs';
+    if (cUom >= 0 && !isNullishCatalogToken(r[cUom])) {
+      rowProvidedFields.push('uom');
+      const uRaw = cleanBoundedString(r[cUom], 30).toLowerCase();
+      if (!KNOWN_UOM_INPUTS.has(uRaw)) {
+        warnings.push({
+          rowNum,
+          name,
+          message: `Unknown UOM "${r[cUom]}" defaulted to "pcs".`,
+        });
+      }
+      uomVal = normalizeUom(uRaw);
+    }
+
+    const packParsed =
+      cPack >= 0
+        ? parseOptFloatField(r[cPack] || '', { integer: true, min: 1, max: 1000 })
+        : { value: null };
+    if (packParsed.invalidReason) {
+      warnings.push({
+        rowNum,
+        name,
+        message: `Default Pack (${packParsed.invalidReason}) set to null.`,
+      });
+    }
+
+    const sellParsed =
+      cSell >= 0
+        ? parseOptFloatField(r[cSell] || '', { min: 0 })
+        : { value: null };
+    if (sellParsed.invalidReason) {
+      warnings.push({
+        rowNum,
+        name,
+        message: `Selling Price (${sellParsed.invalidReason}) set to null.`,
+      });
+    }
+
+    const costParsed =
+      cCost >= 0
+        ? parseOptFloatField(r[cCost] || '', { min: 0 })
+        : { value: null };
+    if (costParsed.invalidReason) {
+      warnings.push({
+        rowNum,
+        name,
+        message: `Cost Price (${costParsed.invalidReason}) set to null.`,
+      });
+    }
+
+    let minStockVal = 5;
+    if (cMin >= 0 && !isNullishCatalogToken(r[cMin])) {
+      const minParsed = parseOptFloatField(r[cMin] || '', { min: 0, max: 100_000 });
+      if (minParsed.value != null) {
+        minStockVal = minParsed.value;
+        rowProvidedFields.push('minStock');
+      } else if (minParsed.invalidReason) {
+        warnings.push({
+          rowNum,
+          name,
+          message: `Min Stock (${minParsed.invalidReason}) defaulted to 5.`,
+        });
+      }
+    }
+
+    let active = true;
+    if (cStatus >= 0 && !isNullishCatalogToken(r[cStatus])) {
+      const stRaw = cleanBoundedString(r[cStatus], 30).toLowerCase();
+      if (/^(?:inactive|archived|disabled|false|no|0)$/.test(stRaw)) {
+        active = false;
+        rowProvidedFields.push('active');
+      } else if (/^(?:active|enabled|true|yes|1)$/.test(stRaw)) {
+        active = true;
+        rowProvidedFields.push('active');
+      } else {
+        warnings.push({
+          rowNum,
+          name,
+          message: `Unrecognized Status "${r[cStatus]}" kept as Active.`,
+        });
+      }
+    }
 
     items.push(
       sanitizeProductInputClient({
+        ...(parsedId ? { id: parsedId } : {}),
+        providedFields: rowProvidedFields,
         skuCode: cSku >= 0 ? r[cSku] : '',
         name,
         sizeLabel: cSize >= 0 ? r[cSize] : 'Standard',
         brand: cBrand >= 0 ? r[cBrand] : '',
         categoryGroup: dept,
         subCategory: sub,
-        uom: cUom >= 0 ? normalizeUom(r[cUom]) : 'pcs',
-        defaultPack: packVal && packVal > 0 ? Math.round(packVal) : null,
-        sellingPrice: cSell >= 0 ? parseOptFloat(r[cSell] || '') : null,
-        costPrice: cCost >= 0 ? parseOptFloat(r[cCost] || '') : null,
-        minStock: minVal != null ? Math.round(minVal) : 5,
+        uom: uomVal,
+        defaultPack: packParsed.value,
+        sellingPrice: sellParsed.value,
+        costPrice: costParsed.value,
+        minStock: minStockVal,
         barcode: cBarcode >= 0 ? r[cBarcode] : '',
         supplierAliases: cSupAlias >= 0 ? splitAliases(r[cSupAlias] || '') : [],
         vendingAliases: cPosAlias >= 0 ? splitAliases(r[cPosAlias] || '') : [],
@@ -702,15 +1038,21 @@ export async function parseCatalogImportXlsx(file: File): Promise<{
     );
   }
 
-  return { items, skippedRows, headersFound: rawHeaders };
+  return {
+    items,
+    skippedRows,
+    skippedReasons: skippedReasons.slice(0, 50),
+    warnings: warnings.slice(0, 100),
+    headersFound: rawHeaders,
+    recognizedColumns,
+  };
 }
 
-export async function exportCatalogProductsXlsx(
+export function buildCatalogExportTable(
   exportedProducts: CatalogProduct[],
-  allProducts: CatalogProduct[],
-  filterSummary?: string,
-): Promise<string> {
-  const productHead: SheetCell[] = [
+  currency = 'RM',
+): { head: SheetCell[]; rows: SheetCell[][] } {
+  const head: SheetCell[] = [
     'ID',
     'SKU Code',
     'Barcode',
@@ -721,8 +1063,8 @@ export async function exportCatalogProductsXlsx(
     'Sub-Category',
     'UOM',
     'Default Pack',
-    'Selling Price (RM)',
-    'Cost Price (RM)',
+    `Selling Price (${currency})`,
+    `Cost Price (${currency})`,
     'Margin %',
     'Min Stock',
     'Status',
@@ -731,7 +1073,7 @@ export async function exportCatalogProductsXlsx(
     'Notes',
   ];
 
-  const productRows: SheetCell[][] = exportedProducts.map((p) => {
+  const rows: SheetCell[][] = exportedProducts.map((p) => {
     const marginPct =
       p.sellingPrice != null && p.sellingPrice > 0 && p.costPrice != null
         ? round2(((p.sellingPrice - p.costPrice) / p.sellingPrice) * 100)
@@ -757,6 +1099,31 @@ export async function exportCatalogProductsXlsx(
       p.notes || '',
     ];
   });
+
+  return { head, rows };
+}
+
+export function exportCatalogProductsCsv(
+  exportedProducts: CatalogProduct[],
+  currency = 'RM',
+): string {
+  const { head, rows } = buildCatalogExportTable(exportedProducts, currency);
+  const stamp = new Date().toISOString().slice(0, 10);
+  const fn = `Master-Product-Catalog_${stamp}.csv`;
+  triggerDownload(fn, buildCsv([head, ...rows]));
+  return fn;
+}
+
+export async function exportCatalogProductsXlsx(
+  exportedProducts: CatalogProduct[],
+  allProducts: CatalogProduct[],
+  filterSummary?: string,
+  currency = 'RM',
+): Promise<string> {
+  const { head: productHead, rows: productRows } = buildCatalogExportTable(
+    exportedProducts,
+    currency,
+  );
 
   const catMap = new Map<
     string,

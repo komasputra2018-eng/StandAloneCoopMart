@@ -755,7 +755,7 @@ async function startServer() {
   app.post(
     '/api/local/products/bulk-import',
     requireLocalAuth,
-    requireLocalAnyPerm(['act.manageProducts', 'act.edit']),
+    requireLocalPerm('act.manageProducts'),
     (req: AuthRequest, res: Response) => {
       try {
         const items = Array.isArray(req.body?.items) ? req.body.items : [];
@@ -784,7 +784,7 @@ async function startServer() {
   app.put(
     '/api/local/products/legacy-dismissed',
     requireLocalAuth,
-    requireLocalAnyPerm(['act.manageProducts', 'act.edit']),
+    requireLocalPerm('act.manageProducts'),
     (req: AuthRequest, res: Response) => {
       try {
         const keys = Array.isArray(req.body?.keys) ? req.body.keys : [];

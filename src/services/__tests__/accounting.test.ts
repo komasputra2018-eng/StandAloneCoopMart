@@ -33,6 +33,13 @@ import {
 } from '../reportKpiLogic';
 import { computeStockReconciliation } from '../stockCore';
 import {
+  buildCatalogExportTable,
+  parseCatalogImportXlsx,
+  sanitizeProductInputClient,
+} from '../productCatalogLogic';
+import { buildCsv } from '../storage';
+import { DEFAULT_RBAC } from '../rbacDefaults';
+import {
   applyPosColumnMapping,
   computeDailySalesTally,
   convertBatchPriceToLineTotal,
@@ -898,3 +905,201 @@ describe('reportKpiLogic — OPEX & CAPEX calculation', () => {
     expect(analytics.kpis.monthsWithCapexCount).toBe(1);
   });
 });
+
+describe('productCatalogLogic — Export/Import round-trip, null safety & permissions', () => {
+  it('round-trips exported Master Product Catalog through both CSV and XLSX including nulls, Archived status, aliases, and formula chars', async () => {
+    const sampleProducts: CatalogProduct[] = [
+      {
+        id: 11,
+        skuCode: 'BEV-011',
+        name: 'Milo Active',
+        sizeLabel: '240ml',
+        brand: 'Nestle',
+        categoryGroup: 'Beverages',
+        subCategory: 'Dairy & Chocolate Milk',
+        uom: 'pcs',
+        defaultPack: 24,
+        sellingPrice: 3.2,
+        costPrice: 2.1,
+        minStock: 10,
+        barcode: '9556001201122',
+        supplierAliases: ['MILO TIN 240ML', 'NESTLE MILO 240'],
+        vendingAliases: ['Milo Can 240ml'],
+        active: true,
+        notes: 'Chiller shelf 1',
+        createdAt: '2026-11-01T00:00:00.000Z',
+        updatedAt: '2026-11-01T00:00:00.000Z',
+      },
+      {
+        id: 12,
+        skuCode: '',
+        name: '+Special Mineral',
+        sizeLabel: 'Standard',
+        brand: '',
+        categoryGroup: 'Other',
+        subCategory: 'Uncategorized',
+        uom: 'box',
+        defaultPack: null,
+        sellingPrice: null,
+        costPrice: null,
+        minStock: 0,
+        barcode: '',
+        supplierAliases: [],
+        vendingAliases: [],
+        active: false,
+        notes: '',
+        createdAt: '2026-11-01T00:00:00.000Z',
+        updatedAt: '2026-11-01T00:00:00.000Z',
+      },
+    ];
+
+    const { head, rows } = buildCatalogExportTable(sampleProducts, 'RM');
+
+    // 1. CSV round-trip
+    const csvText = buildCsv([head, ...rows]);
+    const csvFile = new File([csvText], 'Master-Product-Catalog_2026-12-17.csv', {
+      type: 'text/csv',
+    });
+    const parsedCsv = await parseCatalogImportXlsx(csvFile);
+    expect(parsedCsv.skippedRows).toBe(0);
+    expect(parsedCsv.warnings).toHaveLength(0);
+    expect(parsedCsv.items).toHaveLength(2);
+
+    expect(parsedCsv.items[0].id).toBe(11);
+    expect(parsedCsv.items[0].skuCode).toBe('BEV-011');
+    expect(parsedCsv.items[0].barcode).toBe('9556001201122');
+    expect(parsedCsv.items[0].name).toBe('Milo Active');
+    expect(parsedCsv.items[0].sizeLabel).toBe('240ml');
+    expect(parsedCsv.items[0].brand).toBe('Nestle');
+    expect(parsedCsv.items[0].categoryGroup).toBe('Beverages');
+    expect(parsedCsv.items[0].subCategory).toBe('Dairy & Chocolate Milk');
+    expect(parsedCsv.items[0].uom).toBe('pcs');
+    expect(parsedCsv.items[0].defaultPack).toBe(24);
+    expect(parsedCsv.items[0].sellingPrice).toBe(3.2);
+    expect(parsedCsv.items[0].costPrice).toBe(2.1);
+    expect(parsedCsv.items[0].minStock).toBe(10);
+    expect(parsedCsv.items[0].active).toBe(true);
+    expect(parsedCsv.items[0].supplierAliases).toEqual([
+      'MILO TIN 240ML',
+      'NESTLE MILO 240',
+    ]);
+    expect(parsedCsv.items[0].vendingAliases).toEqual(['Milo Can 240ml']);
+    expect(parsedCsv.items[0].notes).toBe('Chiller shelf 1');
+
+    for (const f of [
+      'skuCode',
+      'name',
+      'sizeLabel',
+      'brand',
+      'categoryGroup',
+      'subCategory',
+      'uom',
+      'defaultPack',
+      'sellingPrice',
+      'costPrice',
+      'minStock',
+      'barcode',
+      'supplierAliases',
+      'vendingAliases',
+      'active',
+      'notes',
+    ] as const) {
+      expect(parsedCsv.items[0].providedFields).toContain(f);
+    }
+
+    expect(parsedCsv.items[1].id).toBe(12);
+    expect(parsedCsv.items[1].skuCode).toBe('');
+    expect(parsedCsv.items[1].barcode).toBe('');
+    expect(parsedCsv.items[1].name).toBe('+Special Mineral');
+    expect(parsedCsv.items[1].sizeLabel).toBe('Standard');
+    expect(parsedCsv.items[1].brand).toBe('');
+    expect(parsedCsv.items[1].categoryGroup).toBe('Other');
+    expect(parsedCsv.items[1].subCategory).toBe('Uncategorized');
+    expect(parsedCsv.items[1].uom).toBe('box');
+    expect(parsedCsv.items[1].defaultPack).toBeNull();
+    expect(parsedCsv.items[1].sellingPrice).toBeNull();
+    expect(parsedCsv.items[1].costPrice).toBeNull();
+    expect(parsedCsv.items[1].minStock).toBe(0);
+    expect(parsedCsv.items[1].active).toBe(false);
+    expect(parsedCsv.items[1].notes).toBe('');
+
+    // 2. XLSX round-trip
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('Master Products');
+    ws.addRow(head.map((c) => (c == null || c === '' ? null : c)));
+    rows.forEach((r) => ws.addRow(r.map((c) => (c == null || c === '' ? null : c))));
+    const xlsxBuf = await wb.xlsx.writeBuffer();
+    const xlsxFile = new File([xlsxBuf], 'Master-Product-Catalog_2026-12-17.xlsx', {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    });
+    const parsedXlsx = await parseCatalogImportXlsx(xlsxFile);
+    expect(parsedXlsx.items).toHaveLength(2);
+    expect(parsedXlsx.items[0].sellingPrice).toBe(3.2);
+    expect(parsedXlsx.items[1].sellingPrice).toBeNull();
+    expect(parsedXlsx.items[1].defaultPack).toBeNull();
+    expect(parsedXlsx.items[1].active).toBe(false);
+    expect(parsedXlsx.items[1].minStock).toBe(0);
+  });
+
+  it('normalizes literal null/N/A/dash tokens cleanly and flags out-of-range fields', async () => {
+    const csv = [
+      'SKU Code,Barcode,Product Name,Size / Weight,Brand,Department,UOM,Default Pack,Selling Price,Cost Price,Min Stock,Status,Supplier Aliases,Notes',
+      'null,N/A,Mineral Water,—,NULL,Beverages,pcs,null,null,-2,5,Active,—,none',
+      'SKU-2,9550000000002,Soda Can,320ml,BrandX,Beverages,bottle,5000,4.50,2.00,-1,Archived,Soda Alias,Note 2',
+      'SKU-3,9550000000003,null,320ml,BrandY,Snacks,pcs,12,2.00,1.00,5,Active,,',
+    ].join('\r\n');
+
+    const file = new File([csv], 'null-checks.csv', { type: 'text/csv' });
+    const parsed = await parseCatalogImportXlsx(file);
+
+    // Row 3 has "null" product name -> skipped cleanly
+    expect(parsed.skippedRows).toBe(1);
+    expect(parsed.items).toHaveLength(2);
+
+    // Row 1: literal null/N/A/dash converted cleanly without creating "null" strings
+    expect(parsed.items[0].skuCode).toBe('');
+    expect(parsed.items[0].barcode).toBe('');
+    expect(parsed.items[0].name).toBe('Mineral Water');
+    expect(parsed.items[0].sizeLabel).toBe('Standard');
+    expect(parsed.items[0].brand).toBe('');
+    expect(parsed.items[0].categoryGroup).toBe('Beverages');
+    expect(parsed.items[0].uom).toBe('pcs');
+    expect(parsed.items[0].defaultPack).toBeNull();
+    expect(parsed.items[0].sellingPrice).toBeNull();
+    expect(parsed.items[0].costPrice).toBeNull();
+    expect(parsed.items[0].minStock).toBe(5);
+    expect(parsed.items[0].supplierAliases).toEqual([]);
+    expect(parsed.items[0].notes).toBe('');
+
+    // Row 2: invalid UOM, out-of-range pack (5000 > 1000), negative minStock -> warnings + safe bounds
+    expect(parsed.items[1].uom).toBe('pcs');
+    expect(parsed.items[1].defaultPack).toBeNull();
+    expect(parsed.items[1].minStock).toBe(5);
+    expect(parsed.items[1].active).toBe(false);
+    expect(parsed.warnings.length).toBeGreaterThan(2);
+
+    // Client sanitizer enforces Firestore length bounds
+    const longItem = sanitizeProductInputClient({
+      name: 'X'.repeat(200),
+      skuCode: 'S'.repeat(80),
+      notes: 'N'.repeat(500),
+      defaultPack: 2000,
+      minStock: 200000,
+    });
+    expect(longItem.name.length).toBe(160);
+    expect(longItem.skuCode?.length).toBe(60);
+    expect(longItem.notes?.length).toBe(400);
+    expect(longItem.defaultPack).toBeNull();
+    expect(longItem.minStock).toBe(5);
+  });
+
+  it('restricts act.manageProducts strictly to manager, admin, and superadmin', () => {
+    expect(DEFAULT_RBAC.superadmin['act.manageProducts']).toBe(true);
+    expect(DEFAULT_RBAC.admin['act.manageProducts']).toBe(true);
+    expect(DEFAULT_RBAC.manager['act.manageProducts']).toBe(true);
+    expect(DEFAULT_RBAC.staff['act.manageProducts']).toBe(false);
+    expect(DEFAULT_RBAC.viewer['act.manageProducts']).toBe(false);
+    expect(DEFAULT_RBAC.guest['act.manageProducts']).toBe(false);
+  });
+});
+

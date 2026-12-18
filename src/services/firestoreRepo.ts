@@ -17,7 +17,7 @@ import {
 import { auth, db } from '../lib/firebase';
 import { handleFirestoreError, OperationType } from '../lib/firestoreError';
 import { DEFAULT_CONFIG, DEFAULT_RACI, DEFAULT_RBAC, ROLE_LABELS } from './rbacDefaults';
-import { normalizeCategorySelection, normalizeUom } from './retailTaxonomy';
+import { groupForSubCategory, normalizeCategorySelection, normalizeUom } from './retailTaxonomy';
 import { buildCarryForwardVendingState } from './stockCore';
 import { dedupPurchases, mergeDailySettlements } from './vendingLogic';
 import type {
@@ -29,6 +29,7 @@ import type {
   BankStatementResult,
   CatalogProduct,
   CatalogProductInput,
+  CatalogProductUpdateField,
   DailyZReadSettlement,
   PosColumnMap,
   PosFormatType,
@@ -296,6 +297,9 @@ function mergeRaci(raw: unknown): RaciMatrix {
 }
 
 async function getSettingValue<T>(key: string): Promise<T | null> {
+  if (key !== 'public_appearance') {
+    requireSignedInUser();
+  }
   const path = `settings/${key}`;
   try {
     const snap = await getDoc(doc(db, 'settings', key));
@@ -455,9 +459,18 @@ function sanitizeNonNegMoney(val: unknown): number {
   return Math.round(n * 100) / 100;
 }
 
+const NULL_TOKEN_RE =
+  /^(?:null|nil|none|n\/a|na|nan|undefined|-|--|—|–|#n\/a|#value!|#ref!|#name\?|#div\/0!|#null!)$/i;
+
+function isNullCellToken(val: unknown): boolean {
+  if (val === undefined || val === null) return true;
+  const s = String(val).trim();
+  return !s || NULL_TOKEN_RE.test(s);
+}
+
 function sanitizeOptionalPrice(val: unknown): number | null {
-  if (val === undefined || val === null || val === '') return null;
-  const n = typeof val === 'number' ? val : Number(val);
+  if (isNullCellToken(val)) return null;
+  const n = typeof val === 'number' ? val : Number(String(val).replace(/,/g, '').trim());
   if (!Number.isFinite(n) || n < 0) return null;
   return Math.round(n * 100) / 100;
 }
@@ -601,12 +614,38 @@ function sanitizeDailySettlements(raw: unknown): DailyZReadSettlement[] {
   return out;
 }
 
+const VALID_PRODUCT_UPDATE_FIELDS = new Set<CatalogProductUpdateField>([
+  'skuCode',
+  'name',
+  'sizeLabel',
+  'brand',
+  'categoryGroup',
+  'subCategory',
+  'uom',
+  'defaultPack',
+  'sellingPrice',
+  'costPrice',
+  'minStock',
+  'barcode',
+  'supplierAliases',
+  'vendingAliases',
+  'active',
+  'notes',
+]);
+
+function cleanProductStr(raw: unknown, maxLen: number): string {
+  if (isNullCellToken(raw)) return '';
+  let s = String(raw).trim();
+  if (/^'[=+\-@]/.test(s)) s = s.slice(1).trim();
+  return s.slice(0, maxLen).trim();
+}
+
 function sanitizeAliasArray(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
   const seen = new Set<string>();
   const out: string[] = [];
   for (const item of raw.slice(0, 100)) {
-    const s = String(item || '').trim().slice(0, 160);
+    const s = cleanProductStr(item, 160);
     const k = s.toUpperCase();
     if (s && !seen.has(k)) {
       seen.add(k);
@@ -617,39 +656,50 @@ function sanitizeAliasArray(raw: unknown): string[] {
 }
 
 function sanitizeCatalogProductInput(raw: CatalogProductInput): CatalogProductInput {
-  const cat = normalizeCategorySelection(raw.categoryGroup, raw.subCategory);
+  const cat = normalizeCategorySelection(
+    isNullCellToken(raw.categoryGroup) ? 'Other' : raw.categoryGroup,
+    isNullCellToken(raw.subCategory) ? 'Uncategorized' : raw.subCategory,
+  );
   let defaultPack: number | null = null;
-  if (raw.defaultPack !== undefined && raw.defaultPack !== null && raw.defaultPack !== ('' as unknown)) {
+  if (!isNullCellToken(raw.defaultPack)) {
     const p = Math.round(Number(raw.defaultPack));
     if (Number.isFinite(p) && p >= 1 && p <= 1000) defaultPack = p;
   }
   let minStock = 5;
-  if (raw.minStock !== undefined && raw.minStock !== null && raw.minStock !== ('' as unknown)) {
+  if (!isNullCellToken(raw.minStock)) {
     const m = Number(raw.minStock);
     if (Number.isFinite(m) && m >= 0 && m <= 100_000) {
       minStock = Math.round(m * 100) / 100;
     }
   }
+  const sizeLabel = cleanProductStr(raw.sizeLabel, 60) || 'Standard';
+  const validId =
+    typeof raw.id === 'number' && Number.isInteger(raw.id) && raw.id > 0
+      ? raw.id
+      : undefined;
+  const providedFields = Array.isArray(raw.providedFields)
+    ? raw.providedFields.filter((f) => VALID_PRODUCT_UPDATE_FIELDS.has(f))
+    : undefined;
+
   return {
-    skuCode: typeof raw.skuCode === 'string' ? raw.skuCode.trim().slice(0, 60) : '',
-    name: typeof raw.name === 'string' ? raw.name.trim().slice(0, 160) : '',
-    sizeLabel:
-      typeof raw.sizeLabel === 'string' && raw.sizeLabel.trim()
-        ? raw.sizeLabel.trim().slice(0, 60)
-        : 'Standard',
-    brand: typeof raw.brand === 'string' ? raw.brand.trim().slice(0, 80) : '',
-    categoryGroup: cat.group,
-    subCategory: cat.subCategory,
-    uom: normalizeUom(raw.uom),
+    ...(validId ? { id: validId } : {}),
+    ...(providedFields ? { providedFields } : {}),
+    skuCode: cleanProductStr(raw.skuCode, 60),
+    name: cleanProductStr(raw.name, 160),
+    sizeLabel,
+    brand: cleanProductStr(raw.brand, 80),
+    categoryGroup: String(cat.group).slice(0, 60) as CatalogProduct['categoryGroup'],
+    subCategory: String(cat.subCategory).slice(0, 80) as CatalogProduct['subCategory'],
+    uom: normalizeUom(isNullCellToken(raw.uom) ? 'pcs' : raw.uom),
     defaultPack,
     sellingPrice: sanitizeOptionalPrice(raw.sellingPrice),
     costPrice: sanitizeOptionalPrice(raw.costPrice),
     minStock,
-    barcode: typeof raw.barcode === 'string' ? raw.barcode.trim().slice(0, 80) : '',
+    barcode: cleanProductStr(raw.barcode, 80),
     supplierAliases: sanitizeAliasArray(raw.supplierAliases),
     vendingAliases: sanitizeAliasArray(raw.vendingAliases),
     active: raw.active !== false,
-    notes: typeof raw.notes === 'string' ? raw.notes.trim().slice(0, 400) : '',
+    notes: cleanProductStr(raw.notes, 400),
   };
 }
 
@@ -845,6 +895,7 @@ export async function recordCloudAuditFs(
 }
 
 async function listAuditEntriesFs(limitCount = 500): Promise<AuditEntry[]> {
+  requireSignedInUser();
   const path = 'audit_logs';
   const maxItems = Math.max(10, Math.min(2000, limitCount));
   try {
@@ -904,6 +955,7 @@ export async function clearCloudAuditFs(): Promise<{ auditEntry: AuditEntry }> {
 }
 
 async function listUsersFs(): Promise<UserAccount[]> {
+  requireSignedInUser();
   const path = 'users';
   try {
     const q = query(collection(db, 'users'), limit(500));
@@ -929,6 +981,7 @@ async function listUsersFs(): Promise<UserAccount[]> {
 
 // ===== Domain Loaders =====
 async function listReceiptsFs(): Promise<Array<Omit<ReceiptRecord, 'blobs' | 'full'>>> {
+  requireSignedInUser();
   const path = 'receipts';
   try {
     const q = query(
@@ -985,6 +1038,7 @@ function hydrateStatementRow(r: Record<string, unknown>): BankStatementResult {
 }
 
 async function listStatementsFs(): Promise<BankStatementResult[]> {
+  requireSignedInUser();
   const path = 'statements';
   try {
     const q = query(
@@ -1008,6 +1062,7 @@ async function listStatementsFs(): Promise<BankStatementResult[]> {
 }
 
 async function getVendingWorkspaceFs(): Promise<VendingWorkspaceData> {
+  requireSignedInUser();
   const metaPath = 'vending_meta/default';
   try {
     const metaSnap = await getDoc(doc(db, 'vending_meta', 'default'));
@@ -1055,6 +1110,7 @@ async function getVendingWorkspaceFs(): Promise<VendingWorkspaceData> {
 }
 
 async function listProductsFs(): Promise<CatalogProduct[]> {
+  requireSignedInUser();
   const path = 'products';
   try {
     const q = query(
@@ -1110,6 +1166,7 @@ async function listProductsFs(): Promise<CatalogProduct[]> {
 }
 
 async function listArchivesFs(): Promise<WorkspaceArchiveRecord[]> {
+  requireSignedInUser();
   const path = 'archives';
   try {
     const q = query(
@@ -1270,6 +1327,7 @@ export async function fetchWorkspaceBootstrapFs(): Promise<WorkspaceBootstrap> {
 }
 
 export async function fetchWorkspaceVersionsFs(): Promise<WorkspaceVersions> {
+  requireSignedInUser();
   const val = await getSettingValue<WorkspaceVersions>('workspace_versions');
   return normalizeVersions(val);
 }
@@ -1277,6 +1335,7 @@ export async function fetchWorkspaceVersionsFs(): Promise<WorkspaceVersions> {
 export async function fetchWorkspaceSliceFs<T>(
   domain: Exclude<VersionDomain, 'products'>,
 ): Promise<{ data: T; version: string }> {
+  requireSignedInUser();
   const versions = await fetchWorkspaceVersionsFs();
   const version = versions[domain] || 'v0';
   if (domain === 'receipts') {
@@ -2317,6 +2376,7 @@ export async function clearWorkspaceMonthInCloudFs(options: {
 
 // ===== Master Product Catalog =====
 export async function fetchCatalogProductsFs(): Promise<CatalogProduct[]> {
+  requireSignedInUser();
   return listProductsFs();
 }
 
@@ -2497,20 +2557,24 @@ export async function bulkImportCatalogProductsFs(
   const existing = await listProductsFs();
   let nextNumericId = existing.reduce((max, p) => Math.max(max, p.id), 0) + 1;
 
+  const byId = new Map<number, CatalogProduct>();
   const byKey = new Map<string, CatalogProduct>();
   const byBarcode = new Map<string, CatalogProduct>();
   const bySku = new Map<string, CatalogProduct>();
-  existing.forEach((p) => {
+  const indexProduct = (p: CatalogProduct) => {
+    if (p.id > 0) byId.set(p.id, p);
     byKey.set(`${normProdKeyDb(p.name)}::${normProdKeyDb(p.sizeLabel || 'Standard')}`, p);
     const bc = (p.barcode || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
     if (bc.length >= 4) byBarcode.set(bc, p);
     const sku = normProdKeyDb(p.skuCode || '');
     if (sku) bySku.set(sku, p);
-  });
+  };
+  existing.forEach(indexProduct);
 
   let createdCount = 0;
   let updatedCount = 0;
   const ops: Array<{ type: 'create' | 'update'; docId: string; payload: Record<string, unknown> }> = [];
+  const opIndexByDocId = new Map<string, number>();
 
   for (const rawItem of items) {
     const item = sanitizeCatalogProductInput(rawItem);
@@ -2519,43 +2583,140 @@ export async function bulkImportCatalogProductsFs(
     const key = `${normProdKeyDb(item.name)}::${normProdKeyDb(sizeLabel)}`;
     const bc = (item.barcode || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
     const sku = normProdKeyDb(item.skuCode || '');
-    const match =
+
+    let match =
       (bc.length >= 4 ? byBarcode.get(bc) : undefined) ||
       (sku ? bySku.get(sku) : undefined) ||
       byKey.get(key);
+    if (!match && item.id && item.id > 0) {
+      const idCand = byId.get(item.id);
+      if (idCand && normProdKeyDb(idCand.name) === normProdKeyDb(item.name)) {
+        match = idCand;
+      }
+    }
+
     const cat = normalizeCategorySelection(item.categoryGroup, item.subCategory);
 
     if (match && match.id > 0) {
       const docId = productMetaCache.get(match.id)?.docId || productDocId(match.id);
-      const nextSup = mergeAliasLists(match.supplierAliases, item.supplierAliases || []);
-      const nextVend = mergeAliasLists(match.vendingAliases, item.vendingAliases || []);
-      const nextCat =
-        match.categoryGroup !== 'Other'
-          ? { group: match.categoryGroup, subCategory: match.subCategory }
-          : cat;
-      const mergedFields = {
-        skuCode: match.skuCode || item.skuCode || '',
-        name: match.name,
-        sizeLabel: match.sizeLabel || 'Standard',
-        brand: match.brand || item.brand || '',
-        categoryGroup: nextCat.group,
-        subCategory:
-          match.subCategory !== 'Uncategorized' ? match.subCategory : nextCat.subCategory,
-        uom: item.uom ? normalizeUom(item.uom) : match.uom,
-        defaultPack: item.defaultPack ?? match.defaultPack ?? null,
-        sellingPrice: item.sellingPrice ?? match.sellingPrice ?? null,
-        costPrice: item.costPrice ?? match.costPrice ?? null,
-        minStock: typeof item.minStock === 'number' ? item.minStock : match.minStock,
-        barcode: match.barcode || item.barcode || '',
-        supplierAliases: nextSup,
-        vendingAliases: nextVend,
-        active: match.active,
-        notes: match.notes || item.notes || '',
+      const hasProvided = Array.isArray(item.providedFields);
+      const hasField = (f: CatalogProductUpdateField) =>
+        hasProvided && item.providedFields!.includes(f);
+
+      let mergedFields: {
+        skuCode: string;
+        name: string;
+        sizeLabel: string;
+        brand: string;
+        categoryGroup: CatalogProduct['categoryGroup'];
+        subCategory: CatalogProduct['subCategory'];
+        uom: CatalogProduct['uom'];
+        defaultPack: number | null;
+        sellingPrice: number | null;
+        costPrice: number | null;
+        minStock: number;
+        barcode: string;
+        supplierAliases: string[];
+        vendingAliases: string[];
+        active: boolean;
+        notes: string;
+      };
+
+      if (hasProvided) {
+        let nextGroup = match.categoryGroup;
+        let nextSub = match.subCategory;
+        if (hasField('subCategory') && cat.subCategory !== 'Uncategorized') {
+          nextGroup = cat.group;
+          nextSub = cat.subCategory;
+        } else if (hasField('subCategory') && cat.subCategory === 'Uncategorized') {
+          nextGroup = hasField('categoryGroup') ? cat.group : match.categoryGroup;
+          nextSub = 'Uncategorized';
+        } else if (hasField('categoryGroup')) {
+          nextGroup = cat.group;
+          nextSub =
+            match.subCategory !== 'Uncategorized' && groupForSubCategory(match.subCategory) === cat.group
+              ? match.subCategory
+              : 'Uncategorized';
+        }
+
+        mergedFields = {
+          skuCode: hasField('skuCode') ? (item.skuCode || '') : match.skuCode,
+          name: hasField('name') ? item.name : match.name,
+          sizeLabel: hasField('sizeLabel') ? sizeLabel : (match.sizeLabel || 'Standard'),
+          brand: hasField('brand') ? (item.brand || '') : match.brand,
+          categoryGroup: nextGroup,
+          subCategory: nextSub,
+          uom: hasField('uom') ? normalizeUom(item.uom) : match.uom,
+          defaultPack: hasField('defaultPack') ? (item.defaultPack ?? null) : (match.defaultPack ?? null),
+          sellingPrice: hasField('sellingPrice') ? (item.sellingPrice ?? null) : (match.sellingPrice ?? null),
+          costPrice: hasField('costPrice') ? (item.costPrice ?? null) : (match.costPrice ?? null),
+          minStock: hasField('minStock') && typeof item.minStock === 'number' ? item.minStock : match.minStock,
+          barcode: hasField('barcode') ? (item.barcode || '') : match.barcode,
+          supplierAliases: hasField('supplierAliases')
+            ? mergeAliasLists([], item.supplierAliases || [])
+            : match.supplierAliases,
+          vendingAliases: hasField('vendingAliases')
+            ? mergeAliasLists([], item.vendingAliases || [])
+            : match.vendingAliases,
+          active: hasField('active') ? (item.active !== false) : match.active,
+          notes: hasField('notes') ? (item.notes || '') : match.notes,
+        };
+      } else {
+        const nextSup = mergeAliasLists(match.supplierAliases, item.supplierAliases || []);
+        const nextVend = mergeAliasLists(match.vendingAliases, item.vendingAliases || []);
+        const nextCat =
+          match.categoryGroup !== 'Other'
+            ? { group: match.categoryGroup, subCategory: match.subCategory }
+            : cat;
+        mergedFields = {
+          skuCode: match.skuCode || item.skuCode || '',
+          name: match.name,
+          sizeLabel: match.sizeLabel || 'Standard',
+          brand: match.brand || item.brand || '',
+          categoryGroup: nextCat.group,
+          subCategory:
+            match.subCategory !== 'Uncategorized' ? match.subCategory : nextCat.subCategory,
+          uom: item.uom ? normalizeUom(item.uom) : match.uom,
+          defaultPack: item.defaultPack ?? match.defaultPack ?? null,
+          sellingPrice: item.sellingPrice ?? match.sellingPrice ?? null,
+          costPrice: item.costPrice ?? match.costPrice ?? null,
+          minStock: typeof item.minStock === 'number' ? item.minStock : match.minStock,
+          barcode: match.barcode || item.barcode || '',
+          supplierAliases: nextSup,
+          vendingAliases: nextVend,
+          active: match.active,
+          notes: match.notes || item.notes || '',
+        };
+      }
+
+      const payload: Record<string, unknown> = {
+        ...mergedFields,
         updatedByUid: fbUser.uid,
         updatedAt: serverTimestamp(),
       };
-      ops.push({ type: 'update', docId, payload: mergedFields });
-      updatedCount += 1;
+
+      const existingOpIdx = opIndexByDocId.get(docId);
+      if (existingOpIdx !== undefined) {
+        const prevOp = ops[existingOpIdx];
+        ops[existingOpIdx] = {
+          type: prevOp.type,
+          docId,
+          payload:
+            prevOp.type === 'create'
+              ? { ...prevOp.payload, ...payload }
+              : payload,
+        };
+      } else {
+        opIndexByDocId.set(docId, ops.length);
+        ops.push({ type: 'update', docId, payload });
+        updatedCount += 1;
+      }
+
+      const updatedPlaceholder: CatalogProduct = {
+        ...match,
+        ...mergedFields,
+      };
+      indexProduct(updatedPlaceholder);
     } else if (!match) {
       const numericId = nextNumericId++;
       const docId = productDocId(numericId);
@@ -2582,6 +2743,7 @@ export async function bulkImportCatalogProductsFs(
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       };
+      opIndexByDocId.set(docId, ops.length);
       ops.push({ type: 'create', docId, payload: newFields });
       createdCount += 1;
       const placeholder: CatalogProduct = {
@@ -2605,9 +2767,7 @@ export async function bulkImportCatalogProductsFs(
         createdAt: '',
         updatedAt: '',
       };
-      byKey.set(key, placeholder);
-      if (bc.length >= 4) byBarcode.set(bc, placeholder);
-      if (sku) bySku.set(sku, placeholder);
+      indexProduct(placeholder);
     }
   }
 

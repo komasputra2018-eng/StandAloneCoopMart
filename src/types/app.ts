@@ -569,7 +569,27 @@ export interface CatalogProduct {
   updatedAt: string;
 }
 
+export type CatalogProductUpdateField =
+  | 'skuCode'
+  | 'name'
+  | 'sizeLabel'
+  | 'brand'
+  | 'categoryGroup'
+  | 'subCategory'
+  | 'uom'
+  | 'defaultPack'
+  | 'sellingPrice'
+  | 'costPrice'
+  | 'minStock'
+  | 'barcode'
+  | 'supplierAliases'
+  | 'vendingAliases'
+  | 'active'
+  | 'notes';
+
 export interface CatalogProductInput {
+  id?: number;
+  providedFields?: CatalogProductUpdateField[];
   skuCode?: string;
   name: string;
   sizeLabel?: string;

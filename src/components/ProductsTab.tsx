@@ -42,12 +42,14 @@ import {
   collectLegacyProductCandidates,
   collectUnlinkedVendingNames,
   computeLegacyMemoryCandidateKey,
+  exportCatalogProductsCsv,
   exportCatalogProductsXlsx,
   formatCatalogProductLabel,
   normCatalogText,
   normalizeCatalogSizeLabel,
   parseCatalogImportXlsx,
   sanitizeProductInputClient,
+  type CatalogImportParseResult,
   type LegacyImportCandidate,
 } from '../services/productCatalogLogic';
 import { CatalogProductPicker } from './CatalogProductPicker';
@@ -251,13 +253,83 @@ export const ProductsTab: React.FC<ProductsTabProps> = ({
 
   // Bulk Excel/CSV Catalog Import state
   const bulkFileInputRef = React.useRef<HTMLInputElement | null>(null);
-  const [bulkPreview, setBulkPreview] = useState<{
-    fileName: string;
-    items: CatalogProductInput[];
-    skippedRows: number;
-    headersFound: string[];
-  } | null>(null);
+  const [bulkPreview, setBulkPreview] = useState<
+    (CatalogImportParseResult & { fileName: string }) | null
+  >(null);
   const [bulkImporting, setBulkImporting] = useState(false);
+
+  const bulkMatchStats = useMemo(() => {
+    if (!bulkPreview) return null;
+    const byId = new Map<number, CatalogProduct>();
+    const byBarcode = new Map<string, CatalogProduct>();
+    const bySku = new Map<string, CatalogProduct>();
+    const byKey = new Map<string, CatalogProduct>();
+    const indexP = (p: CatalogProduct) => {
+      if (p.id > 0) byId.set(p.id, p);
+      const bc = (p.barcode || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+      if (bc.length >= 4) byBarcode.set(bc, p);
+      const sku = normCatalogText(p.skuCode || '');
+      if (sku) bySku.set(sku, p);
+      byKey.set(
+        `${normCatalogText(p.name)}::${normCatalogText(p.sizeLabel || 'Standard')}`,
+        p,
+      );
+    };
+    products.forEach(indexP);
+
+    let createCount = 0;
+    let updateCount = 0;
+    const actions: Array<'create' | 'update'> = [];
+    const seenUpdatedIds = new Set<number>();
+
+    for (const it of bulkPreview.items) {
+      const bc = (it.barcode || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+      const sku = normCatalogText(it.skuCode || '');
+      const key = `${normCatalogText(it.name)}::${normCatalogText(it.sizeLabel || 'Standard')}`;
+      let match =
+        (bc.length >= 4 ? byBarcode.get(bc) : undefined) ||
+        (sku ? bySku.get(sku) : undefined) ||
+        byKey.get(key);
+      if (!match && it.id && it.id > 0) {
+        const cand = byId.get(it.id);
+        if (cand && normCatalogText(cand.name) === normCatalogText(it.name)) {
+          match = cand;
+        }
+      }
+      if (match && match.id > 0) {
+        actions.push('update');
+        if (!seenUpdatedIds.has(match.id)) {
+          seenUpdatedIds.add(match.id);
+          updateCount++;
+        }
+      } else {
+        actions.push('create');
+        createCount++;
+        indexP({
+          id: -1,
+          skuCode: it.skuCode || '',
+          name: it.name,
+          sizeLabel: it.sizeLabel || 'Standard',
+          brand: it.brand || '',
+          categoryGroup: it.categoryGroup || 'Other',
+          subCategory: it.subCategory || 'Uncategorized',
+          uom: it.uom || 'pcs',
+          defaultPack: it.defaultPack ?? null,
+          sellingPrice: it.sellingPrice ?? null,
+          costPrice: it.costPrice ?? null,
+          minStock: it.minStock ?? 5,
+          barcode: it.barcode || '',
+          supplierAliases: [],
+          vendingAliases: [],
+          active: it.active !== false,
+          notes: '',
+          createdAt: '',
+          updatedAt: '',
+        });
+      }
+    }
+    return { createCount, updateCount, actions };
+  }, [bulkPreview, products]);
 
   const [statusMsg, setStatusMsg] = useState<{
     text: string;
@@ -778,21 +850,29 @@ export const ProductsTab: React.FC<ProductsTabProps> = ({
   const handleBulkFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
-    if (!file || !canManage) return;
+    if (!file) return;
+    if (!canManage) {
+      setStatusMsg({
+        text: 'Permission denied: only Managers, Admins, or Super Admins can import catalog products.',
+        tone: 'bad',
+      });
+      return;
+    }
     try {
       const parsed = await parseCatalogImportXlsx(file);
       if (parsed.items.length === 0) {
+        const hint =
+          parsed.skippedReasons[0]?.reason ||
+          'Ensure there is a "Product Name" or "Name" header column and at least one non-null product row.';
         setStatusMsg({
-          text: `No valid product rows found in "${file.name}". Ensure there is a "Product Name" or "Name" header column.`,
+          text: `No valid product rows found in "${file.name}". ${hint}`,
           tone: 'bad',
         });
         return;
       }
       setBulkPreview({
         fileName: file.name,
-        items: parsed.items,
-        skippedRows: parsed.skippedRows,
-        headersFound: parsed.headersFound,
+        ...parsed,
       });
     } catch (err: unknown) {
       setStatusMsg({
@@ -1017,6 +1097,38 @@ export const ProductsTab: React.FC<ProductsTabProps> = ({
     }
   };
 
+  const handleExportCsv = () => {
+    if (exporting) return;
+    if (onGuardExport && !onGuardExport()) return;
+    if (!canExport) return;
+    if (sortedProducts.length === 0) {
+      setStatusMsg({
+        text: 'No matching products to export. Clear or adjust filters first.',
+        tone: 'bad',
+      });
+      return;
+    }
+    try {
+      const fn = exportCatalogProductsCsv(sortedProducts, currency);
+      onLogExport?.(
+        'Exported Master Product Catalog (.csv)',
+        `${sortedProducts.length} product(s) exported to ${fn}`,
+      );
+      setStatusMsg({
+        text: `Exported ${sortedProducts.length} product(s) to ${fn}. You can edit this CSV and re-import it back.`,
+        tone: 'ok',
+      });
+    } catch (err: unknown) {
+      setStatusMsg({
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Failed to export product catalog to CSV.',
+        tone: 'bad',
+      });
+    }
+  };
+
   const handleExportExcel = async () => {
     if (exporting) return;
     if (onGuardExport && !onGuardExport()) return;
@@ -1043,6 +1155,7 @@ export const ProductsTab: React.FC<ProductsTabProps> = ({
         sortedProducts,
         products,
         filterSummary,
+        currency,
       );
       onLogExport?.(
         'Exported Master Product Catalog (.xlsx)',
@@ -1196,12 +1309,26 @@ export const ProductsTab: React.FC<ProductsTabProps> = ({
               {exporting ? 'Exporting…' : `Export Excel (.xlsx)`}
             </span>
           </button>
+          <button
+            type="button"
+            disabled={!canExport || sortedProducts.length === 0 || exporting}
+            onClick={handleExportCsv}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg oh-btn-alt text-xs font-medium cursor-pointer disabled:opacity-50"
+            title={
+              sortedProducts.length === 0
+                ? 'No products in current filter to export'
+                : `Export ${sortedProducts.length} shown product(s) to CSV (.csv)`
+            }
+          >
+            <Download className="w-3.5 h-3.5 text-[var(--accent)]" />
+            <span>Export CSV</span>
+          </button>
           {canManage && (
             <>
               <input
                 ref={bulkFileInputRef}
                 type="file"
-                accept=".xlsx,.csv"
+                accept=".xlsx,.csv,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                 className="hidden"
                 onChange={(e) => void handleBulkFileChange(e)}
               />
@@ -1209,7 +1336,7 @@ export const ProductsTab: React.FC<ProductsTabProps> = ({
                 type="button"
                 onClick={() => bulkFileInputRef.current?.click()}
                 className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg oh-btn-alt text-xs font-medium cursor-pointer"
-                title="Bulk import or update up to 5,000 SKUs from Excel (.xlsx) or CSV"
+                title="Bulk import or update up to 5,000 SKUs from Excel (.xlsx) or CSV (.csv)"
               >
                 <FileSpreadsheet className="w-3.5 h-3.5 text-[var(--accent)]" />
                 <span>Import Excel / CSV</span>
@@ -2250,7 +2377,7 @@ export const ProductsTab: React.FC<ProductsTabProps> = ({
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="oh-panel rounded-2xl w-[min(95vw,980px)] max-h-[88vh] flex flex-col shadow-2xl overflow-hidden"
+            className="oh-panel rounded-2xl w-[min(96vw,1080px)] max-h-[88vh] flex flex-col shadow-2xl overflow-hidden"
           >
             <div className="px-5 py-4 border-b border-[var(--line)] flex items-start justify-between gap-3 shrink-0">
               <div>
@@ -2258,10 +2385,20 @@ export const ProductsTab: React.FC<ProductsTabProps> = ({
                   Bulk Catalog Import Preview — {bulkPreview.fileName}
                 </h2>
                 <p className="text-xs text-[var(--muted)] mt-0.5">
-                  {bulkPreview.items.length} SKU row(s) ready to import (up to 5,000 per file)
-                  {bulkPreview.skippedRows > 0 ? ` · ${bulkPreview.skippedRows} empty/header rows skipped` : ''}.
-                  Existing SKUs with matching barcode or name+size will be updated cleanly.
+                  {bulkPreview.items.length} SKU row(s) ready
+                  {bulkMatchStats
+                    ? ` (${bulkMatchStats.createCount} new, ${bulkMatchStats.updateCount} update)`
+                    : ''}
+                  {bulkPreview.skippedRows > 0
+                    ? ` · ${bulkPreview.skippedRows} skipped`
+                    : ''}
+                  . Blank or &quot;null&quot; cells cleanly clear nullable fields (prices, pack, SKU, brand, notes) while keeping required defaults safe.
                 </p>
+                {bulkPreview.recognizedColumns.length > 0 && (
+                  <div className="text-[11px] text-[var(--muted)] mt-1">
+                    Mapped columns: {bulkPreview.recognizedColumns.join(', ')}
+                  </div>
+                )}
               </div>
               <button
                 type="button"
@@ -2274,47 +2411,98 @@ export const ProductsTab: React.FC<ProductsTabProps> = ({
               </button>
             </div>
 
+            {(bulkPreview.warnings.length > 0 || bulkPreview.skippedReasons.length > 0) && (
+              <div className="px-5 py-2.5 border-b border-[var(--line)] bg-[var(--warn)]/10 text-[11px] space-y-1 max-h-28 overflow-y-auto shrink-0">
+                {bulkPreview.skippedReasons.slice(0, 6).map((s, idx) => (
+                  <div key={`skip-${idx}`} className="text-[var(--bad)]">
+                    Skipped: {s.reason}
+                  </div>
+                ))}
+                {bulkPreview.warnings.slice(0, 8).map((w, idx) => (
+                  <div key={`warn-${idx}`} className="text-[var(--warn)]">
+                    Row {w.rowNum} ({w.name}): {w.message}
+                  </div>
+                ))}
+                {(bulkPreview.warnings.length > 8 || bulkPreview.skippedReasons.length > 6) && (
+                  <div className="text-[var(--muted)]">
+                    Additional validation notices truncated for preview.
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="flex-1 min-h-0 p-4 overflow-auto">
               <div className="border border-[var(--line)] rounded-xl overflow-x-auto">
-                <table className="w-full min-w-[760px] text-xs border-collapse tabular-nums">
+                <table className="w-full min-w-[920px] text-xs border-collapse tabular-nums">
                   <thead className="sticky top-0 z-10 bg-[var(--accent2)] text-white text-left">
                     <tr>
+                      <th className="py-2 px-2.5">Action</th>
                       <th className="py-2 px-2.5">Barcode</th>
                       <th className="py-2 px-2.5">SKU Code</th>
                       <th className="py-2 px-2.5">Product Name</th>
                       <th className="py-2 px-2.5">Department</th>
                       <th className="py-2 px-2.5">UOM</th>
+                      <th className="py-2 px-2.5 text-right">Pack</th>
                       <th className="py-2 px-2.5 text-right">Sell ({currency})</th>
                       <th className="py-2 px-2.5 text-right">Cost ({currency})</th>
                       <th className="py-2 px-2.5 text-right">Min Stock</th>
+                      <th className="py-2 px-2.5">Status</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {bulkPreview.items.slice(0, 80).map((it, idx) => (
-                      <tr key={idx} className="border-t border-[var(--line)]">
-                        <td className="py-1.5 px-2.5 font-mono-num text-[var(--muted)]">
-                          {it.barcode || '—'}
-                        </td>
-                        <td className="py-1.5 px-2.5 font-mono-num text-[var(--muted)]">
-                          {it.skuCode || '—'}
-                        </td>
-                        <td className="py-1.5 px-2.5 font-medium text-[var(--ink)]">
-                          {it.name}
-                          {it.sizeLabel && it.sizeLabel !== 'Standard' ? ` (${it.sizeLabel})` : ''}
-                        </td>
-                        <td className="py-1.5 px-2.5 text-[var(--muted)]">
-                          {it.categoryGroup} · {it.subCategory}
-                        </td>
-                        <td className="py-1.5 px-2.5">{it.uom || 'pcs'}</td>
-                        <td className="py-1.5 px-2.5 text-right">
-                          {it.sellingPrice != null ? it.sellingPrice.toFixed(2) : '—'}
-                        </td>
-                        <td className="py-1.5 px-2.5 text-right">
-                          {it.costPrice != null ? it.costPrice.toFixed(2) : '—'}
-                        </td>
-                        <td className="py-1.5 px-2.5 text-right">{it.minStock ?? 5}</td>
-                      </tr>
-                    ))}
+                    {bulkPreview.items.slice(0, 80).map((it, idx) => {
+                      const act = bulkMatchStats?.actions[idx] || 'create';
+                      return (
+                        <tr key={idx} className="border-t border-[var(--line)]">
+                          <td className="py-1.5 px-2.5 whitespace-nowrap">
+                            <span
+                              className={
+                                act === 'update'
+                                  ? 'font-semibold text-[var(--accent)]'
+                                  : 'font-semibold text-[var(--ok)]'
+                              }
+                            >
+                              {act === 'update' ? 'Update' : 'New'}
+                            </span>
+                          </td>
+                          <td className="py-1.5 px-2.5 font-mono-num text-[var(--muted)]">
+                            {it.barcode || '—'}
+                          </td>
+                          <td className="py-1.5 px-2.5 font-mono-num text-[var(--muted)]">
+                            {it.skuCode || '—'}
+                          </td>
+                          <td className="py-1.5 px-2.5 font-medium text-[var(--ink)]">
+                            {it.name}
+                            {it.sizeLabel && it.sizeLabel !== 'Standard' ? ` (${it.sizeLabel})` : ''}
+                          </td>
+                          <td className="py-1.5 px-2.5 text-[var(--muted)]">
+                            {it.categoryGroup} · {it.subCategory}
+                          </td>
+                          <td className="py-1.5 px-2.5">{it.uom || 'pcs'}</td>
+                          <td className="py-1.5 px-2.5 text-right">
+                            {it.defaultPack != null ? it.defaultPack : 'null'}
+                          </td>
+                          <td className="py-1.5 px-2.5 text-right">
+                            {it.sellingPrice != null ? it.sellingPrice.toFixed(2) : 'null'}
+                          </td>
+                          <td className="py-1.5 px-2.5 text-right">
+                            {it.costPrice != null ? it.costPrice.toFixed(2) : 'null'}
+                          </td>
+                          <td className="py-1.5 px-2.5 text-right">{it.minStock ?? 5}</td>
+                          <td className="py-1.5 px-2.5 whitespace-nowrap">
+                            <span
+                              className={
+                                it.active !== false
+                                  ? 'text-[var(--ok)] font-medium'
+                                  : 'text-[var(--muted)]'
+                              }
+                            >
+                              {it.active !== false ? 'Active' : 'Archived'}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -2336,7 +2524,7 @@ export const ProductsTab: React.FC<ProductsTabProps> = ({
               </button>
               <button
                 type="button"
-                disabled={bulkImporting}
+                disabled={bulkImporting || !canManage}
                 onClick={() => void handleConfirmBulkFileImport()}
                 className="px-4 py-1.5 rounded-lg oh-btn-primary text-xs font-semibold cursor-pointer disabled:opacity-50"
               >
